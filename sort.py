@@ -121,16 +121,54 @@ def _order_stations(stations: list[list[Feature]],
     return [stations[i] for i in idx]
 
 
+def two_opt_from_start(seq, dist_start, dist):
+    """从固定起点（原点）出发的开放路径 2-opt。seq 为站/簇下标序列。
+    反转 seq[i..j] 段：去掉边 (前驱,seq[i])、(seq[j],后继)，换上
+    (前驱,seq[j])、(seq[i],后继)，变短才接受。返回 (新序列, 节省量)。
+    只用于 nearest/cluster 的贪心结果消交叉；绕板不经过此函数。"""
+    seq = list(seq)
+    n = len(seq)
+    saved = 0.0
+    improved = True
+    while improved:
+        improved = False
+        for i in range(n - 1):
+            a = seq[i - 1] if i > 0 else None       # None = 虚拟起点
+            b = seq[i]
+            for j in range(i + 1, n):
+                c = seq[j]
+                d = seq[j + 1] if j + 1 < n else None   # None = 终点后无边
+                if a is None:                            # 段含首站：起点边重接
+                    delta = dist_start(c) - dist_start(b)
+                    if d is not None:
+                        delta += dist(b, d) - dist(c, d)
+                elif d is None:                          # 段到末尾：b 变新终点
+                    delta = dist(a, c) - dist(a, b)
+                else:
+                    delta = dist(a, c) + dist(b, d) - dist(a, b) - dist(c, d)
+                if delta < -1e-9:
+                    seq[i:j + 1] = seq[i:j + 1][::-1]
+                    saved -= delta
+                    improved = True
+    return seq, saved
+
+
 def _nearest_order(stations, anchor_of) -> list[list[Feature]]:
+    # 贪心最近邻打底，再 2-opt 消除交叉路线（空跑只降不升）
     remaining = list(range(len(stations)))
     cur = (0.0, 0.0)
-    ordered: list[list[Feature]] = []
+    idx: list[int] = []
     while remaining:
         i = min(remaining, key=lambda i: math.dist(cur, anchor_of(stations[i])))
-        ordered.append(stations[i])
+        idx.append(i)
         cur = anchor_of(stations[i])
         remaining.remove(i)
-    return ordered
+    anchors = [anchor_of(st) for st in stations]     # 2-opt：消交叉，起点(原点)不动
+    idx, _ = two_opt_from_start(
+        idx,
+        dist_start=lambda i: math.dist((0.0, 0.0), anchors[i]),
+        dist=lambda a, b: math.dist(anchors[a], anchors[b]))
+    return [stations[i] for i in idx]
 
 
 def _cluster_stations(stations: list[list[Feature]], anchor_of,
@@ -194,11 +232,22 @@ def _sort_cluster(enabled: list[Feature], disabled: list[Feature],
     ordered: list[Feature] = []
     cur = (0.0, 0.0)
 
-    # 簇间最近邻：从原点出发，每次去最近的未访问簇
+    # 簇间顺序：贪心最近邻出访问序 → 2-opt 消交叉（起点固定原点）；
+    # 簇内配对式循环与外轮廓最后切割逻辑不动
     remaining = list(range(len(clusters)))
+    visit: list[int] = []
     while remaining:
         ci = min(remaining, key=lambda i: math.dist(cur, cl_anchor(clusters[i])))
         remaining.remove(ci)
+        visit.append(ci)
+        cur = cl_anchor(clusters[ci])
+    cl_anchors = [cl_anchor(clusters[i]) for i in range(len(clusters))]
+    visit, _ = two_opt_from_start(
+        visit,
+        dist_start=lambda i: math.dist((0.0, 0.0), cl_anchors[i]),
+        dist=lambda a, b: math.dist(cl_anchors[a], cl_anchors[b]))
+
+    for ci in visit:
         # 簇内配对式循环：取最近的未做清槽 → 做它 → 立即做离它最近的
         # 未做非清槽（"孔"，形心配对、组内清槽先）；无清槽时按最近邻取任意
         # （内层用 todo，勿与外层簇循环的 remaining 重名——重名会提前终止簇遍历）

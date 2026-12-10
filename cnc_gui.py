@@ -14,52 +14,37 @@ from pathlib import Path
 from tkinter import ttk, filedialog, messagebox
 from dataclasses import asdict
 
-from cam import CamJob
+from cam import (Board, load_board, sort_board,
+                 moves_by_tool as cam_moves_by_tool,
+                 moves_by_feature as cam_moves_by_feature,
+                 export_by_tool as cam_export_by_tool)
 from canvas_view import CanvasView, C_BG, C_COVERAGE, C_COVER_HOLE
 from panels import LeftViews, ParamsPanel, STRATEGIES
 import toolpath
-from model import (JobConfig, Tool, ToolLibrary, Feature, Move, THROUGH_HOLE,
-                   DRILL, COUNTERBORE, RECT_POCKET, POCKET, CIRCULAR_POCKET,
+from model import (JobConfig, Tool, ToolLibrary, Feature, Move, RuleParams,
+                   filter_keys, FILTER_ISSUES,
+                   THROUGH_HOLE, DRILL, COUNTERBORE, RECT_POCKET, POCKET,
+                   CIRCULAR_POCKET,
                    SPIRAL, VECTOR_CUT, OFFSET_POCKET, PARALLEL_POCKET)
 from io_dxf import ROLE_IGNORE
-from recognize import Rules, HoleRule, LayerDefault
+from recognize import (Rules, HoleRule, LayerDefault, split_params,
+                       hole_params_defaults, layer_params_defaults,
+                       RULES_ISSUES)
 
 APP_TITLE = "DXF→CNC 刀路生成器（平面多层板 2.5D）"
 ROOT_DIR = Path(__file__).resolve().parent
 CONFIG = ROOT_DIR / "config"
 
 
+def _lib_signature(lib) -> tuple:
+    """刀具库签名（id+直径+切削F），混选时对比快照与全局是否一致。"""
+    return tuple(sorted((t.id, round(t.diameter, 4), round(t.feed_f, 1))
+                        for t in lib.tools.values()))
+
+
 # ----------------------------------------------------------------------------
-# 批量作业：一块板 = 一个 DXF 的识别结果 + 排序
+# 批量作业：一块板 = 一个 DXF 的识别结果 + 排序（Board 定义见 cam.py）
 # ----------------------------------------------------------------------------
-
-class _EmptyDxfData:
-    """过程文件板的空 DXF 数据壳。"""
-    layer_roles: dict = {}
-    entities: list = []
-    ignored: list = []
-
-
-class Board:
-    def __init__(self, name: str, path: str, result, ordered: list,
-                 data=None, layer_counts: dict | None = None,
-                 ignored_objs: list | None = None,
-                 moves_by_tool: dict | None = None,
-                 feature_moves: dict | None = None):
-        self.name = name
-        self.path = path
-        self.result = result
-        self.ordered = ordered
-        self.data = data if data is not None else _EmptyDxfData()
-        self.layer_counts = layer_counts or {}
-        # 忽略层显示对象列表（画布"忽略层"开关用）：
-        # {"kind": "polyline"/"circle"/"text"/"point", ...}
-        self.ignored_objs = ignored_objs or []
-        # 刀路快照 {tool_id: [Move]}（baoyuan 恢复后画布可复查刀轨）
-        self.moves_by_tool = moves_by_tool or {}
-        # 按特征分组刀路快照 {feature_id: [Move]}（覆盖区点选高亮复查一致性）
-        self.feature_moves = feature_moves or {}
-
 
 class App(tk.Tk):
     def __init__(self):
@@ -76,7 +61,12 @@ class App(tk.Tk):
                 lib = ToolLibrary(Tool.load_library(CONFIG / "tools.json"))
             except Exception:
                 pass
-        self.job = CamJob(cfg, rules, lib)
+        # 全局配置（全组共享）+ 活动板指针（Board 自带全部板级状态，
+        # 切板 = 换指针，无数据搬运，杜绝串板）
+        self.cfg = cfg
+        self.rules = rules
+        self.lib = lib
+        self.current: Board | None = None
         self._sort_var = tk.StringVar(value="绕板默认")
 
         self._build_toolbar()
@@ -111,11 +101,11 @@ class App(tk.Tk):
         # 板厚 / 回零
         ttk.Label(bar, text="板厚:").pack(side=tk.LEFT, padx=(10, 0))
         self.ent_thick = ttk.Entry(bar, width=5)
-        self.ent_thick.insert(0, str(self.job.cfg.stock_thickness))
+        self.ent_thick.insert(0, str(self.cfg.stock_thickness))
         self.ent_thick.pack(side=tk.LEFT)
         ttk.Label(bar, text="回零Y:").pack(side=tk.LEFT, padx=(10, 0))
         self.ent_home = ttk.Entry(bar, width=6)
-        self.ent_home.insert(0, str(self.job.cfg.home[1]))
+        self.ent_home.insert(0, str(self.cfg.home[1]))
         self.ent_home.pack(side=tk.LEFT)
         ttk.Button(bar, text="适应视图", command=lambda: self.view.fit_view()
                    ).pack(side=tk.LEFT, padx=(10, 2))
@@ -148,7 +138,7 @@ class App(tk.Tk):
                             command=self.view.redraw).pack(side=tk.LEFT, padx=2)
 
         # 右：参数
-        self.params = ParamsPanel(main, self.job.lib, self.job.cfg)
+        self.params = ParamsPanel(main, self.lib)
         self.params.pack(side=tk.LEFT, fill=tk.Y, padx=(2, 4), pady=2)
         self.params.on_change = self._refresh_views
         self.views.on_reorder = self.reorder_feature
@@ -163,21 +153,30 @@ class App(tk.Tk):
         bar = ttk.Label(self, textvariable=self.status, relief=tk.SUNKEN,
                         anchor=tk.W, padding=(8, 3))
         bar.pack(side=tk.BOTTOM, fill=tk.X)
+        # 配置告警回放：Rules.load/filter_keys 在状态栏建立前已发生
+        # （warnings 走 stderr，pythonw 下不可见，暂存清单是唯一来源）
+        issues = RULES_ISSUES + FILTER_ISSUES
+        if issues:
+            self.status.set("配置告警：" + "；".join(issues[:3])
+                            + ("…" if len(issues) > 3 else ""))
+        RULES_ISSUES.clear()
+        FILTER_ISSUES.clear()
 
     # ---------------------------------------------------------------- 动作
     def _read_stock_inputs(self):
         """读取用户改的板厚/回零。"""
         try:
-            self.job.cfg.stock_thickness = float(self.ent_thick.get())
+            self.cfg.stock_thickness = float(self.ent_thick.get())
         except ValueError:
             pass
         try:
-            self.job.cfg.home = (0.0, float(self.ent_home.get()))
+            self.cfg.home = (0.0, float(self.ent_home.get()))
         except ValueError:
             pass
 
     def _load_one_board(self, path: str) -> Board:
-        res = self.job.load(path)
+        b = load_board(path, self.cfg, self.rules)
+        res = b.result
         # 跨板编号：特征/轮廓 id 加"板名-"前缀，避免多板 F000 冲突（中文板名合法）
         prefix = Path(path).stem + "-"
         cmap = {c.id: prefix + c.id for c in res.contours}
@@ -188,42 +187,38 @@ class App(tk.Tk):
             f.contour_id = cmap.get(f.contour_id, f.contour_id)
             f.paired_ids = [cmap.get(x, x) for x in f.paired_ids]
         counts: dict[str, int] = {}
-        for e in self.job.data.entities + self.job.data.ignored:
+        for e in b.data.entities + b.data.ignored:
             counts[e.layer] = counts.get(e.layer, 0) + 1
         # 忽略层显示对象：折线（LINE/ARC/多段线）、圆、以及 DIMENSION/HATCH/
         # TEXT 等参考实体在 io_dxf 展开好的渲染子对象（尺寸线/标注文字/剖面线）
         ignored_objs: list[dict] = []
-        for e in self.job.data.ignored:
+        for e in b.data.ignored:
             if e.circle is not None:
                 ignored_objs.append({"kind": "circle", "circle": e.circle})
             elif len(e.points) >= 2:
                 ignored_objs.append({"kind": "polyline", "pts": e.points})
             ignored_objs.extend(getattr(e, "render", []))
-        return Board(Path(path).stem, str(path), res, list(self.job.ordered),
-                     self.job.data, counts, ignored_objs)
+        b.layer_counts = counts
+        b.ignored_objs = ignored_objs
+        return b
 
     def gen_toolpath_preview(self):
         """生成刀路预览：只算当前活动板，结果缓存进 Board（切板不丢）。"""
-        if not (0 <= self.active_idx < len(self.boards)):
+        if self.current is None:
             messagebox.showinfo("提示", "请先导入 DXF / 过程文件")
             return
-        b = self.boards[self.active_idx]
-        self.job.result = b.result
-        if b.ordered:
-            # 板缓存有排序（切板存回/打开 baoyuan/排序与手动调整同步过）→ 采用；
-            # 为空（单板导入后从未排序落盘）→ 保留 job.ordered 内存最新序，
-            # 防止 moves_by_tool 里空列表触发 sort() 硬编码 around 回退（019 修复）
-            self.job.ordered = b.ordered
-        b.moves_by_tool = self.job.moves_by_tool()
-        b.feature_moves = self.job.moves_by_feature()
-        b.ordered = self.job.ordered       # moves_by_tool 内部可能自动排序，存回板
-        if b.moves_by_tool:
-            self.view.set_toolpath(next(iter(b.moves_by_tool.values())))
-        self._update_coverage(b.moves_by_tool, b.feature_moves)
-        if b.moves_by_tool:
-            n_seg = sum(len(v) for v in b.moves_by_tool.values())
+        b = self.current
+        # 板缓存有排序（切板/打开 baoyuan/排序与手动调整同步过）→ 采用；
+        # 为空 → moves_by_tool 内部按绕板现排（019 修复语义保留）
+        b.moves_cache = cam_moves_by_tool(b, self.lib, self.cfg)
+        b.feature_cache = cam_moves_by_feature(b, self.lib, self.cfg)
+        if b.moves_cache:
+            self.view.set_toolpath(next(iter(b.moves_cache.values())))
+        self._update_coverage(b.moves_cache, b.feature_cache)
+        if b.moves_cache:
+            n_seg = sum(len(v) for v in b.moves_cache.values())
             self.status.set(f"已生成刀路预览：{b.name} / "
-                            f"{len(b.moves_by_tool)} 把刀 / {n_seg} 段")
+                            f"{len(b.moves_cache)} 把刀 / {n_seg} 段")
         else:
             self.status.set(f"未生成刀路：{b.name}（检查特征深度/刀具设置）")
 
@@ -243,10 +238,15 @@ class App(tk.Tk):
         self._read_stock_inputs()
         boards: list[Board] = []
         errs: list[str] = []
+        diff_snap = 0   # 刀具库与当前全局不一致的 .baoyuan 板数
         for p in paths:
             try:
                 if p.lower().endswith(".baoyuan"):
-                    boards.append(self._board_from_baoyuan(p, restore_globals=False))
+                    b = self._board_from_baoyuan(p, restore_globals=False)
+                    if b.lib is not None and _lib_signature(b.lib) != \
+                            _lib_signature(self.lib):
+                        diff_snap += 1
+                    boards.append(b)
                 else:
                     boards.append(self._load_one_board(p))
             except Exception as e:  # noqa: BLE001
@@ -255,6 +255,11 @@ class App(tk.Tk):
             messagebox.showwarning("部分文件导入失败", "\n".join(errs[:6]))
         if not boards:
             return
+        if diff_snap:
+            messagebox.showwarning(
+                "过程文件刀具库差异",
+                f"{diff_snap} 个过程文件的刀具库与当前不同，\n"
+                f"其刀路/导出将按文件内快照重算。")
         self.boards = boards
         self.active_idx = -1
         self._set_active(0, sort_now=True)
@@ -264,16 +269,16 @@ class App(tk.Tk):
                         + ("…" if len(boards) > 6 else ""))
 
     def _set_active(self, i: int, sort_now: bool = False):
-        """切换活动板：视图/参数全部切换；跨板"应用到全组"生效。"""
+        """切换活动板：换指针 + 刷新视图；跨板"应用到全组"生效。
+
+        Board 自带全部板级状态（result/ordered/data/刀路缓存），
+        切板零拷贝，无"存回/恢复"——串板在结构上不可能发生。
+        """
         if not (0 <= i < len(self.boards)):
             return
-        if 0 <= self.active_idx < len(self.boards):   # 存回当前板排序
-            self.boards[self.active_idx].ordered = self.job.ordered
         self.active_idx = i
         b = self.boards[i]
-        self.job.result = b.result
-        self.job.ordered = b.ordered
-        self.job.data = b.data
+        self.current = b
         self._dxf_path = b.path
         self.views.fill_layers(b.data.layer_roles, b.layer_counts)
         self.view.set_data(b.result.contours, b.result.features, b.ignored_objs)
@@ -284,9 +289,9 @@ class App(tk.Tk):
         # 恢复该板刀路预览与覆盖区（须在 do_sort/_refresh_views 之后，
         # 两者都会清空画布 moves）。仅显示板缓存（"生成刀路"按钮 / 导出 /
         # baoyuan 快照写入），缓存空则画布无刀路——不懒加载现算。
-        if b.moves_by_tool:
-            self.view.set_toolpath(next(iter(b.moves_by_tool.values())))
-        self._update_coverage(b.moves_by_tool, b.feature_moves)
+        if b.moves_cache:
+            self.view.set_toolpath(next(iter(b.moves_cache.values())))
+        self._update_coverage(b.moves_cache, b.feature_cache)
         # "应用到全组"跨板：同名分组所有板一起改
         self.params._all_features = [f for bb in self.boards
                                      for f in bb.result.features]
@@ -304,11 +309,10 @@ class App(tk.Tk):
         刀径从刀具库按刀取——不同刀直径不同，禁止用第一把刀刀径统一算。
         """
         from shapely.ops import unary_union
+        result = self.current.result if self.current is not None else None
         # 特征覆盖区：fid → 该特征全部 FEED 段沿其刀具刀径的并集
-        by_fid = {f.id: f for f in self.job.result.features} \
-            if self.job.result else {}
-        by_cid = {c.id: c for c in self.job.result.contours} \
-            if self.job.result else {}
+        by_fid = {f.id: f for f in result.features} if result else {}
+        by_cid = {c.id: c for c in result.contours} if result else {}
         # 绿色覆盖：所有策略（含 CONTOUR 轮廓 / SPIRAL 螺旋的刀径宽条带）
         polys: list = []
         fcov: dict = {}
@@ -317,7 +321,7 @@ class App(tk.Tk):
             if f is None:
                 continue
             try:
-                dia = self.job.lib.get(f.params.tool_id).diameter
+                dia = self.lib.get(f.params.tool_id).diameter
             except KeyError:
                 continue
             pg = toolpath.covered_area(mv, dia)
@@ -328,7 +332,6 @@ class App(tk.Tk):
         # 红色漏切：仅清槽特征（偏置/平行）目标可达区 − 总覆盖；
         # 螺旋/轮廓只走一圈、避让岛保留，不属于漏切，不参与
         missed_polys: list = []
-        result = self.job.result
         for f in (result.features if result is not None else []):
             if f.params.strategy not in (OFFSET_POCKET, PARALLEL_POCKET):
                 continue
@@ -338,13 +341,13 @@ class App(tk.Tk):
             if ct is None or not ct.closed:
                 continue
             try:
-                dia = self.job.lib.get(f.params.tool_id).diameter
+                dia = self.lib.get(f.params.tool_id).diameter
             except KeyError:
                 continue
             islands = toolpath._collect_islands(ct, result.contours,
-                                                self.job.cfg)
+                                                self.cfg)
             m = toolpath.pocket_missed_area(
-                ct.pts, islands, dia, self.job.cfg,
+                ct.pts, islands, dia, self.cfg,
                 f.params.allowance, green_union)
             if m is not None:
                 missed_polys.append(m)
@@ -357,22 +360,20 @@ class App(tk.Tk):
         self.view.set_coverage_draw_data(cov_draw, missed_draw)
 
     def do_sort(self):
-        if not self.job.result:
+        if self.current is None or not self.current.result:
             return
         strategy = self._sort_names.get(self._sort_var.get(), "around")
-        self.job.sort(strategy)
-        # 同步板缓存（019 修复）：否则"排序 → 生成刀路"时
-        # gen_toolpath_preview 的 job.ordered = b.ordered 会把排序回退
-        if 0 <= self.active_idx < len(self.boards):
-            self.boards[self.active_idx].ordered = self.job.ordered
+        sort_board(self.current, strategy)
         self._refresh_views()
-        n = sum(1 for f in self.job.ordered if f.params.enabled)
+        n = sum(1 for f in self.current.ordered if f.params.enabled)
         self.status.set(f"排序完成：{n} 个启用特征（{self._sort_var.get()}）")
 
     def reorder_feature(self, fid: str, action: str, value):
         """手动调整顺序：set=移动到第 value 位；up/down/first/last。
         其余特征自动顺延，序号压缩为连续 1..N；切到"手动锁定"模式。"""
-        lst = list(self.job.ordered)
+        if self.current is None:
+            return
+        lst = list(self.current.ordered)
         ids = [f.id for f in lst]
         if fid not in ids:
             return
@@ -393,11 +394,8 @@ class App(tk.Tk):
             lst.insert(idx, f)
         for i, ff in enumerate(lst):
             ff.order = i + 1
-        self.job.ordered = lst
-        # 同步板缓存（019 修复）：否则"手动排序 → 生成刀路"时
-        # job.ordered = b.ordered（板内仍是导入时的旧序/空）会把手动序回退
-        if 0 <= self.active_idx < len(self.boards):
-            self.boards[self.active_idx].ordered = self.job.ordered
+        # 直接写活动板（Board 自带状态，无需同步回 job）
+        self.current.ordered = lst
         self._sort_var.set("手动锁定")
         self._refresh_views()
         self.status.set(f"手动排序：{f.kind_cn()} → 第 {f.order} 号")
@@ -420,38 +418,41 @@ class App(tk.Tk):
                       board: Board | None = None, moves_map: dict | None = None):
         """导出 CNC 时同步保存过程文件（几何快照 + 全部参数 + 忽略层 + 刀路，可复查/复现）。
 
-        board 必传：忽略层/图层角色显式从 Board 取。禁止读 self.job.data ——
-        批量导出循环里 job.data 仍指向上一块板（未随 result/ordered 切换）。
-        moves_map 未传时用 job.moves_by_tool() 现算（此时 job.result/ordered
-        已切到 board，结果正确）。
+        board 必传：几何快照/忽略层/刀路全部从板取——Board 自带状态，
+        不存在全局会话可串（历史 bug 018 根因已随 CamJob 移除）。
+        moves_map 未传时用 moves_by_tool(board) 现算。
         """
         import json
         from datetime import datetime
+        if board is None or board.result is None:
+            return None
+        # 板级优先：混选场景下快照应记录该板实际用的刀具库/配置
+        snap_lib = board.lib or self.lib
+        snap_cfg = board.cfg or self.cfg
         snap = {
             "format": "baoyuan-process/1",
             "saved_at": datetime.now().isoformat(timespec="seconds"),
             "dxf_path": dxf_path or getattr(self, "_dxf_path", ""),
-            "tools": [asdict(t) for t in self.job.lib.tools.values()],
-            "job_cfg": asdict(self.job.cfg),
+            "tools": [asdict(t) for t in snap_lib.tools.values()],
+            "job_cfg": asdict(snap_cfg),
             "sort_mode": self._sort_names.get(self._sort_var.get(), "around"),
-            "contours": [asdict(c) for c in self.job.result.contours],
-            "stock_id": self.job.result.stock.id if self.job.result.stock else "",
-            "features": [asdict(f) for f in self.job.result.features],
+            "contours": [asdict(c) for c in board.result.contours],
+            "stock_id": board.result.stock.id if board.result.stock else "",
+            "features": [asdict(f) for f in board.result.features],
         }
-        if board is not None:
-            # 忽略层显示对象 / 图层角色与计数 / 刀路快照（tuple 经 json 自动转 list，
-            # 画布按索引访问，list 与 tuple 兼容，加载侧无需转回）
-            snap["layer_roles"] = dict(board.data.layer_roles)
-            snap["layer_counts"] = dict(board.layer_counts)
-            snap["ignored_objs"] = board.ignored_objs
-            m = moves_map if moves_map is not None else self.job.moves_by_tool()
-            snap["moves_by_tool"] = {tid: [asdict(mv) for mv in lst]
-                                     for tid, lst in m.items()}
-            # 按特征分组刀路（覆盖区点选高亮复查与导出时一致；此处 job.result
-            # 已是 board 的，与 moves_by_tool 循环结果一致）
-            fm = self.job.moves_by_feature()
-            snap["feature_moves"] = {fid: [asdict(mv) for mv in lst]
-                                     for fid, lst in fm.items()}
+        # 忽略层显示对象 / 图层角色与计数 / 刀路快照（tuple 经 json 自动转 list，
+        # 画布按索引访问，list 与 tuple 兼容，加载侧无需转回）
+        snap["layer_roles"] = dict(board.data.layer_roles)
+        snap["layer_counts"] = dict(board.layer_counts)
+        snap["ignored_objs"] = board.ignored_objs
+        m = moves_map if moves_map is not None \
+            else cam_moves_by_tool(board, self.lib, self.cfg)
+        snap["moves_by_tool"] = {tid: [asdict(mv) for mv in lst]
+                                 for tid, lst in m.items()}
+        # 按特征分组刀路（覆盖区点选高亮复查与导出时一致）
+        fm = cam_moves_by_feature(board, self.lib, self.cfg)
+        snap["feature_moves"] = {fid: [asdict(mv) for mv in lst]
+                                 for fid, lst in fm.items()}
         p = out_dir / f"{basename}.baoyuan"
         p.write_text(json.dumps(snap, ensure_ascii=False), encoding="utf-8")
         return p
@@ -462,24 +463,38 @@ class App(tk.Tk):
         restore_globals=True 时恢复全局配置/刀具库/排序模式（单文件打开用）；
         多文件混选时传 False，避免反复覆盖当前会话配置。
         """
-        from model import Contour, Feature, FeatureParams
+        from model import Contour, Feature, FeatureParams, FILTER_ISSUES
         from recognize import RecognitionResult
         data = json.loads(Path(path).read_text(encoding="utf-8"))
+        n_warn = len(FILTER_ISSUES)   # 记录基线，尾部取增量弹窗
         contours = []
         for d in data["contours"]:
             d["pts"] = [(x, y) for x, y in d["pts"]]
             d["centroid"] = tuple(d["centroid"])
             d["bbox"] = tuple(d["bbox"])
-            contours.append(Contour(**d))
+            contours.append(Contour(**filter_keys(Contour, d)))
         features = []
         for d in data["features"]:
             pd = d.pop("params")
-            features.append(Feature(**d, params=FeatureParams(**pd)))
+            # 旧快照可能残留已删除字段（如 feed_override）→ 过滤防崩溃
+            features.append(Feature(**filter_keys(Feature, d),
+                                    params=FeatureParams(
+                                        **filter_keys(FeatureParams, pd))))
+        # 快照的配置/刀具库：无论 restore_globals 真假都存进板（板级快照），
+        # 混选时不再静默丢弃；旧快照无这些字段 → None=跟随全局
+        tools = [Tool(**filter_keys(Tool, t))
+                 for t in data.get("tools", [])]
+        snap_cfg = JobConfig(**filter_keys(JobConfig,
+                                           data.get("job_cfg", {}))) \
+            if data.get("job_cfg") else None
+        snap_lib = ToolLibrary(tools) if tools else None
         if restore_globals:
-            tools = [Tool(**t) for t in data.get("tools", [])]
-            self.job.cfg = JobConfig(**data.get("job_cfg", {}))
-            if tools:
-                self.job.lib = ToolLibrary(tools)
+            # 单文件打开语义=完全恢复会话（保持现状）
+            if snap_cfg is not None:
+                self.cfg = snap_cfg
+            if snap_lib is not None:
+                self.lib = snap_lib
+                self.params.lib = self.lib   # 面板构造时抓的是旧引用，同步
             mode = data.get("sort_mode", "手动锁定")
             for cn, key in self._sort_names.items():
                 if key == mode or cn == mode:
@@ -495,16 +510,26 @@ class App(tk.Tk):
         ordered = sorted(features, key=lambda f: f.order)
         # 恢复忽略层显示对象 / 图层角色与计数 / 刀路快照
         # （旧格式无这些字段 → 空默认，行为与现状一致）
-        moves_by_tool = {tid: [Move(**m) for m in lst]
+        moves_by_tool = {tid: [Move(**filter_keys(Move, m)) for m in lst]
                          for tid, lst in data.get("moves_by_tool", {}).items()}
-        feature_moves = {fid: [Move(**m) for m in lst]
+        feature_moves = {fid: [Move(**filter_keys(Move, m)) for m in lst]
                          for fid, lst in data.get("feature_moves", {}).items()}
         board = Board(Path(path).stem, data.get("dxf_path", ""), result, ordered,
                       layer_counts=data.get("layer_counts", {}),
                       ignored_objs=data.get("ignored_objs", []),
-                      moves_by_tool=moves_by_tool,
-                      feature_moves=feature_moves)
+                      moves_cache=moves_by_tool,
+                      feature_cache=feature_moves,
+                      cfg=snap_cfg, lib=snap_lib)
         board.data.layer_roles = data.get("layer_roles", {})
+        # 本次快照触发的新增忽略字段告警：弹窗可见（已弹即消费，防重复）
+        new_issues = FILTER_ISSUES[n_warn:]
+        del FILTER_ISSUES[n_warn:]
+        if new_issues:
+            messagebox.showwarning(
+                "过程文件兼容提示",
+                "；".join(new_issues[:3])
+                + ("…" if len(new_issues) > 3 else ""),
+                parent=self)
         return board
 
     def _load_baoyuan(self, path: str):
@@ -527,8 +552,14 @@ class App(tk.Tk):
         """注册 .baoyuan 双击关联（写 HKCU，免管理员）。"""
         import winreg
         exe = sys.executable
-        script = str(ROOT_DIR / "cnc_gui.py")
-        cmd = f'"{exe}" "{script}" "%1"'
+        if getattr(sys, "frozen", False):
+            # 打包版（PyInstaller）：exe 即程序本体，双击的文件直接作第 1 个
+            # 参数（主入口 argv[1] 判断天然成立）。不能带 _internal\cnc_gui.py
+            # ——PyInstaller 不落源码，那是个死链，双击会开空白窗。
+            cmd = f'"{exe}" "%1"'
+        else:
+            # 源码版：python.exe 跑脚本，文件作第 2 个参数
+            cmd = f'"{exe}" "{ROOT_DIR / "cnc_gui.py"}" "%1"'
         try:
             with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\.baoyuan") as k:
                 winreg.SetValueEx(k, None, 0, winreg.REG_SZ, "baoyuan.cncfile")
@@ -551,19 +582,20 @@ class App(tk.Tk):
         清覆盖区，需重新点"生成刀路"；False 仅刷新显示（切板路径用，
         不丢已算刀路）。
         """
-        if not self.job.result:
+        if self.current is None or not self.current.result:
             return
+        result = self.current.result
         # 跨板：分组树聚合所有板（批量编辑）；列表/画布仍为活动板
         all_feats = [f for b in self.boards for f in b.result.features] or \
-                    self.job.result.features
+                    result.features
         board_of = {f.id: b.name for b in self.boards for f in b.result.features}
         closed_of = {c.id: c.closed
                      for b in self.boards for c in b.result.contours} or \
-                    {c.id: c.closed for c in self.job.result.contours}
+                    {c.id: c.closed for c in result.contours}
         self.params._closed_of = closed_of
         self.views._closed_of = closed_of   # 分组右键"矢量反向"判定用
-        self.views.fill_features(self.job.result.features,
-                                 self.job.result.contours,
+        self.views.fill_features(result.features,
+                                 result.contours,
                                  all_features=all_feats, board_of=board_of)
         # 参数可能变了：失效活动板缓存并清覆盖区数据（须在 set_data_keep
         # 之前——其内部 redraw 会画已清空的覆盖区）；切板路径不失效
@@ -573,12 +605,12 @@ class App(tk.Tk):
             # 重算"，不再把改动前的旧刀轨挂在画布上。切板路径走
             # invalidate=False 不受影响，仍能显示该板已算好的刀路。
             for b in self.boards:
-                b.moves_by_tool = {}
-                b.feature_moves = {}
+                b.moves_cache = {}
+                b.feature_cache = {}
         self.view.coverage_draw_list = []
         self.view.missed_draw_list = []
         self.view._cov_items = {}
-        self.view.set_data_keep(self.job.result.features)
+        self.view.set_data_keep(result.features)
         # 刀路预览清空（参数可能变了）
         self.view.moves = []
 
@@ -594,19 +626,20 @@ class App(tk.Tk):
                     return
 
     def export_cnc(self):
-        if not self.job.result:
+        if self.current is None or not self.current.result:
             messagebox.showinfo("提示", "请先打开 DXF")
             return
+        b = self.current
         # ---- 导出前检查 ----
         problems: list[str] = []
-        lib = self.job.lib
-        for f in self.job.result.features:
+        lib = self.lib
+        for f in b.result.features:
             if not f.params.enabled:
                 continue
             if f.params.depth <= 0:
                 problems.append(f"无深度：{f.label}")
             tool = lib.tools.get(f.params.tool_id)
-            ct = next((c for c in self.job.result.contours
+            ct = next((c for c in b.result.contours
                        if c.id == f.contour_id), None)
             if tool and ct and ct.is_circle and ct.diameter:
                 if tool.diameter > ct.diameter - 0.2:
@@ -620,43 +653,42 @@ class App(tk.Tk):
         if not out:
             return
         p = Path(out)
-        written = self.job.export_by_tool(p.parent, p.stem)
+        written = cam_export_by_tool(b, p.parent, lib, self.cfg, basename=p.stem)
         if not written:
             messagebox.showwarning("提示", "没有可导出的刀路（全部禁用或无深度）")
             return
         # 刀路预览（第一把刀，轨迹线维持现状）+ 覆盖区（全部刀参与，按各自刀径）
-        moves_map = self.job.moves_by_tool()
+        moves_map = cam_moves_by_tool(b, lib, self.cfg)
         first = next(iter(moves_map.values()))
         self.view.set_toolpath(first)
-        board = self.boards[self.active_idx] if 0 <= self.active_idx < len(self.boards) else None
-        if board is not None:
-            # 导出参数已定：现算存回板缓存，切回活动板时覆盖区/点选高亮与导出时一致
-            board.moves_by_tool = moves_map
-            board.feature_moves = self.job.moves_by_feature()
-            self._update_coverage(board.moves_by_tool, board.feature_moves)
+        # 导出参数已定：现算存回板缓存，切回活动板时覆盖区/点选高亮与导出时一致
+        b.moves_cache = moves_map
+        b.feature_cache = cam_moves_by_feature(b, lib, self.cfg)
+        self._update_coverage(b.moves_cache, b.feature_cache)
         # 同步保存过程文件（同名 .baoyuan，含几何快照 + 忽略层 + 刀路）
-        bp = self._save_baoyuan(p.parent, p.stem, board=board, moves_map=moves_map)
+        bp = self._save_baoyuan(p.parent, p.stem, board=b, moves_map=moves_map)
         self.status.set("已导出：" + "  ".join(str(v) for v in written.values())
                         + f"  |  过程文件 {bp.name}")
 
     def export_batch(self):
-        """批量导出：每板独立 CNC + 过程文件，板名作文件名。"""
+        """批量导出：每板独立 CNC + 过程文件，板名作文件名。
+
+        Board 自带状态：逐板 export_by_tool 不触碰 self.current，
+        活动板界面（含排序/刀路缓存）全程不受影响，无需恢复。
+        """
         if not self.boards:
             messagebox.showinfo("提示", "请先批量导入 DXF")
             return
         out_dir = filedialog.askdirectory(title="批量导出到目录")
         if not out_dir:
             return
-        if 0 <= self.active_idx < len(self.boards):
-            self.boards[self.active_idx].ordered = self.job.ordered
         strategy = self._sort_names.get(self._sort_var.get(), "around")
-        lib = self.job.lib
+        lib = self.lib
         # ---- 每板导出前检查 ----
         problems: list[str] = []
         for b in self.boards:
             if not b.ordered:
-                self.job.result = b.result
-                b.ordered = self.job.sort(strategy)
+                sort_board(b, strategy)
             for f in b.result.features:
                 if not f.params.enabled:
                     continue
@@ -669,32 +701,16 @@ class App(tk.Tk):
                         problems.append(f"[{b.name}] 刀径过大：{f.label}")
         if problems:
             messagebox.showwarning("批量导出检查未通过", "\n".join(problems[:10]))
-            self._restore_active_job()
-            self._set_active(self.active_idx)
             return
         # ---- 导出 ----
         results: list[str] = []
         for b in self.boards:
-            self.job.result = b.result
-            self.job.ordered = b.ordered
-            written = self.job.export_by_tool(out_dir, b.name)
+            written = cam_export_by_tool(b, out_dir, lib, self.cfg)
             if written:
                 self._save_baoyuan(Path(out_dir), b.name, dxf_path=b.path, board=b)
                 results.append(f"{b.name}：" + "  ".join(str(v) for v in written.values()))
-        self._restore_active_job()
-        self._set_active(self.active_idx)
         self.status.set("批量导出完成（" + str(len(results)) + " 板）")
         messagebox.showinfo("批量导出完成", "\n".join(results) or "无可导出内容")
-
-    def _restore_active_job(self):
-        """把 job 三件套切回活动板状态。批量导出循环会临时把 job 指向
-        其他板（result/ordered/data），结束前必须恢复，否则 _set_active
-        开头"存回当前板排序"会把外板的 ordered 写进活动板缓存（串板）。"""
-        if 0 <= self.active_idx < len(self.boards):
-            ab = self.boards[self.active_idx]
-            self.job.result = ab.result
-            self.job.ordered = ab.ordered
-            self.job.data = ab.data
 
     # ---------------------------------------------------------------- 联动
     def _features_by_ids(self, fids: set[str]) -> list:
@@ -702,13 +718,15 @@ class App(tk.Tk):
         if self.boards:
             return [f for b in self.boards for f in b.result.features
                     if f.id in fids]
-        return [f for f in (self.job.result.features if self.job.result else [])
+        return [f for f in ((self.current.result.features
+                             if self.current is not None else []) or [])
                 if f.id in fids]
 
     def _on_list_select(self, _e=None):
         fids = self.views.selected_feature_ids()
-        self.view.select([i for i in fids if i in
-                          {f.id for f in self.job.result.features}])
+        cur_ids = {f.id for f in self.current.result.features} \
+            if self.current is not None and self.current.result else set()
+        self.view.select([i for i in fids if i in cur_ids])
         self.params.show(self._features_by_ids(fids))
 
     def _on_canvas_select(self, _e=None):
@@ -718,18 +736,18 @@ class App(tk.Tk):
 
     def open_tools(self):
         """打开刀具库管理窗口。"""
-        ToolDialog(self, self.job.lib, CONFIG / "tools.json",
+        ToolDialog(self, self.lib, CONFIG / "tools.json",
                    on_saved=self.params.refresh_tools)
 
     def open_rules(self):
         """打开规则集管理窗口（可视化编辑 rules.json）。"""
         RulesDialog(self, CONFIG / "rules.json",
-                    tool_ids=list(self.job.lib.tools.keys()),
+                    tool_ids=list(self.lib.tools.keys()),
                     on_saved=self._apply_rules)
 
     def _apply_rules(self, rules: Rules):
         """规则集写入文件后，当前会话识别规则即时切换（重新导入 DXF 生效）。"""
-        self.job.rules = rules
+        self.rules = rules
 
 
 # ----------------------------------------------------------------------------
@@ -916,6 +934,7 @@ class RuleTab(ttk.Frame):
                            ("tool", "刀号", "combo_edit", tool_ids),
                            ("depth", "深度 mm", "entry"),
                            ("n_passes", "分刀次数（空=按步距）", "entry"),
+                           ("stepdown", "步距 mm（0=按次数）", "entry"),
                            ("strategy", "策略", "combo", _RULE_STRATS),
                            ("stepover_factor", "行距系数(×刀径)", "entry"),
                            ("stepover_mm", "行距 mm（空=用系数）", "entry"),
@@ -1078,6 +1097,7 @@ class RuleTab(ttk.Frame):
                 d["name"] = self.vars["name"].get().strip()
                 if not d["name"]:
                     raise ValueError("图层名不能为空")
+                d["stepdown"] = float(self.vars["stepdown"].get() or 0)
             d["tool"] = self.vars["tool"].get().strip() or "T1"
             d["depth"] = float(self.vars["depth"].get() or 0)
             if d["depth"] < 0:
@@ -1140,6 +1160,12 @@ class RuleTab(ttk.Frame):
             self._refresh()
 
 
+def _rule_flat(d: dict) -> dict:
+    """规则 JSON 条目（旧平铺/新嵌套）→ 表单回填用平铺 dict。"""
+    cond, pd = split_params(d)
+    return {**cond, **pd}
+
+
 class RulesDialog(tk.Toplevel):
     """规则集管理：可视化编辑 rules.json（孔规则 + 图层规则）。
 
@@ -1160,11 +1186,13 @@ class RulesDialog(tk.Toplevel):
         nb.add(self.tab_holes, text=" 孔规则 ")
         self.tab_layers = RuleTab(nb, "layers", tool_ids, self._write)
         nb.add(self.tab_layers, text=" 图层规则 ")
-        hd = asdict(HoleRule(diameter=0.0))
+        hd = {"diameter": 0.0, "kind": THROUGH_HOLE,
+              **asdict(hole_params_defaults())}
         self.tab_holes.fill(
-            [{**hd, **h} for h in data.get("standard_holes", [])])
-        ld = asdict(LayerDefault())
-        self.tab_layers.fill([{"name": k, **ld, **v} for k, v in
+            [{**hd, **_rule_flat(h)} for h in data.get("standard_holes", [])])
+        ld = asdict(layer_params_defaults())
+        self.tab_layers.fill([{"name": k, **ld, **_rule_flat(v)}
+                              for k, v in
                               data.get("layer_defaults", {}).items()])
 
     def _load(self) -> dict:
@@ -1177,17 +1205,14 @@ class RulesDialog(tk.Toplevel):
             return {}
 
     def _write(self):
-        holes = [{k: d.get(k) for k in ("diameter", "kind", "tool", "depth",
-                                        "n_passes", "stepdown", "strategy",
-                                        "stepover_factor", "stepover_mm",
-                                        "parallel_axis", "pocket_direction")}
+        # key 白名单由 RuleParams 字段自动生成（禁止手写字符串元组）；
+        # 图层规则表单已补 stepdown 输入列，孔/图层共用同一白名单
+        pf = RuleParams.json_fields()
+        holes = [{"diameter": d.get("diameter", 0.0),
+                  "kind": d.get("kind", THROUGH_HOLE),
+                  "params": {k: d.get(k) for k in pf}}
                  for d in self.tab_holes.data]
-        layers = {d["name"]: {k: d.get(k) for k in ("depth", "n_passes",
-                                                    "strategy", "tool",
-                                                    "stepover_factor",
-                                                    "stepover_mm",
-                                                    "parallel_axis",
-                                                    "pocket_direction")}
+        layers = {d["name"]: {"params": {k: d.get(k) for k in pf}}
                   for d in self.tab_layers.data}
         data = {"standard_holes": holes, "layer_defaults": layers}
         try:
@@ -1199,9 +1224,13 @@ class RulesDialog(tk.Toplevel):
             return
         if self.on_saved:
             rules = Rules()
-            rules.standard_holes = [HoleRule(**h) for h in holes]
-            rules.layer_defaults = {k: LayerDefault(**v)
-                                    for k, v in layers.items()}
+            rules.standard_holes = [
+                HoleRule(h["diameter"], h["kind"],
+                         RuleParams(**filter_keys(RuleParams, h["params"])))
+                for h in holes]
+            rules.layer_defaults = {
+                k: LayerDefault(RuleParams(**filter_keys(RuleParams, v["params"])))
+                for k, v in layers.items()}
             self.on_saved(rules)
         messagebox.showinfo("已保存", "已保存到 rules.json", parent=self)
 

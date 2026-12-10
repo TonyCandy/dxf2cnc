@@ -1,4 +1,5 @@
 {
+  "$schema": "./rules.schema.json",
   "standard_holes": [
     {
       "diameter": 11.0,
@@ -91,7 +92,7 @@
       "tool": "T1",
       "stepover_factor": 0.9,
       "stepover_mm": null,
-      "parallel_axis": "X",
+      "parallel_axis": "Y",
       "pocket_direction": "outside_in"
     },
     "偏置清槽": {

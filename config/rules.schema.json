@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "dxf2cnc rules.json",
+  "description": "规则集：孔规则 + 图层默认。加载校验由 recognize._validate_rules_data 轻量实现（不依赖 jsonschema）。",
+  "type": "object",
+  "properties": {
+    "standard_holes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["diameter"],
+        "properties": {
+          "diameter": {"type": "number", "description": "匹配孔径 mm"},
+          "kind": {"type": "string", "enum": ["THROUGH_HOLE", "COUNTERBORE", "DRILL"]},
+          "params": {"$ref": "#/$defs/ruleParams"}
+        }
+      }
+    },
+    "layer_defaults": {
+      "type": "object",
+      "description": "键=图层名；值含 RuleParams（含 stepdown，表单可填）",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "params": {"$ref": "#/$defs/ruleParams"}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "ruleParams": {
+      "type": "object",
+      "properties": {
+        "tool": {"type": "string"},
+        "depth": {"type": "number"},
+        "n_passes": {"type": ["integer", "null"], "minimum": 1},
+        "stepdown": {"type": ["number", "null"]},
+        "strategy": {"type": "string"},
+        "stepover_factor": {"type": "number"},
+        "stepover_mm": {"type": ["number", "null"]},
+        "parallel_axis": {"type": "string", "enum": ["X", "Y"]},
+        "pocket_direction": {"type": "string", "enum": ["outside_in", "inside_out"]}
+      }
+    }
+  }
+}

@@ -16,10 +16,11 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from cam import CamJob                                    # noqa: E402
+from cam import load_board, sort_board, export_by_tool   # noqa: E402
 from model import (JobConfig, Feature, FeatureParams, THROUGH_HOLE,  # noqa: E402
                    COUNTERBORE, DRILL, RECT_POCKET, OUTLINE, UNKNOWN,
                    SPIRAL, PARALLEL_POCKET, OFFSET_POCKET, Entity,
+                   ToolLibrary,
                    RAPID, FEED, PLUNGE, RETRACT)
 from sort import sort_features                            # noqa: E402
 from model import Tool as ModelTool                       # noqa: E402
@@ -48,22 +49,24 @@ OUT = ROOT / "tests" / "out"
 
 
 @pytest.fixture()
-def job1() -> CamJob:
-    job = CamJob(GOLDEN_CFG())
-    job.load(DXF)
-    job.sort()
-    return job
+def job1():
+    """黄金样例：加载 + 绕板排序。返回 (board, cfg, lib)。"""
+    cfg = GOLDEN_CFG()
+    board = load_board(DXF, cfg)
+    sort_board(board, "around")
+    return board, cfg, ToolLibrary()
 
 
 # P1 同心识别 ---------------------------------------------------------------
 
-def test_p1_concentric(job1: CamJob):
-    fs = job1.result.features
+def test_p1_concentric(job1):
+    board, cfg, lib = job1
+    fs = board.result.features
     holes = [f for f in fs if f.kind == THROUGH_HOLE]
     bores = [f for f in fs if f.kind == COUNTERBORE]
     assert len(holes) == 6 and len(bores) == 6
     # 每组同心
-    by_id = {c.id: c for c in job1.result.contours}
+    by_id = {c.id: c for c in board.result.contours}
     for h in holes:
         assert h.paired_ids, f"{h.label} 未配对沉孔"
     outs = [f for f in fs if f.kind == OUTLINE]
@@ -73,8 +76,8 @@ def test_p1_concentric(job1: CamJob):
 # P2 图层0 内槽（领跑2） ------------------------------------------------------
 
 def test_p2_inner_rect_pocket():
-    job = CamJob(GOLDEN_CFG())
-    res = job.load(DXF2)
+    cfg = GOLDEN_CFG()
+    res = load_board(DXF2, cfg).result
     holes = [f for f in res.features if f.kind == THROUGH_HOLE]
     pockets = [f for f in res.features if f.kind == RECT_POCKET]
     outlines = [f for f in res.features if f.kind == OUTLINE]
@@ -91,8 +94,8 @@ def test_p2_inner_rect_pocket():
 # P3 图层名缺失（把手图：圆在粗实线层） ---------------------------------------
 
 def test_p3_layername_fallback():
-    job = CamJob(GOLDEN_CFG())
-    res = job.load(DXF_HANDLE)
+    cfg = GOLDEN_CFG()
+    res = load_board(DXF_HANDLE, cfg).result
     holes = [f for f in res.features if f.kind == THROUGH_HOLE]
     bores = [f for f in res.features if f.kind == COUNTERBORE]
     assert len(holes) == 4, "粗实线层上的 φ11 应兜底识别为通孔"
@@ -104,22 +107,24 @@ def test_p3_layername_fallback():
 
 # P4 参考层过滤 --------------------------------------------------------------
 
-def test_p4_reference_filtered(job1: CamJob):
+def test_p4_reference_filtered(job1):
+    board, cfg, lib = job1
     # 加工实体不含尺寸线层
-    layers = {e.layer for e in job1.data.entities}
+    layers = {e.layer for e in board.data.entities}
     assert not any("尺寸" in l for l in layers)
     # DIMENSION 不参与
-    assert all(e.etype != "DIMENSION" for e in job1.data.entities)
+    assert all(e.etype != "DIMENSION" for e in board.data.entities)
 
 
 # P5 绕板排序 ---------------------------------------------------------------
 
-def test_p5_around_order(job1: CamJob):
+def test_p5_around_order(job1):
+    board, cfg, lib = job1
     expected = [(20.0, 20.0), (20.0, 535.43), (20.0, 1050.86),
                 (498.0, 1050.86), (498.0, 535.43), (498.0, 20.0)]
-    by_id = {c.id: c for c in job1.result.contours}
+    by_id = {c.id: c for c in board.result.contours}
     seq = []
-    for f in job1.ordered:
+    for f in board.ordered:
         if f.kind != THROUGH_HOLE or not f.params.enabled:
             continue
         c = by_id[f.contour_id]
@@ -131,9 +136,10 @@ def test_p5_around_order(job1: CamJob):
 
 # P6/P7 螺旋半径与分刀 -------------------------------------------------------
 
-def test_p6_spiral_radius(job1: CamJob):
-    tool = job1.lib.get("T1")
-    mv = toolpath.helical_hole(20.0, 20.0, 11.0, tool, [25.0], job1.cfg)
+def test_p6_spiral_radius(job1):
+    board, cfg, lib = job1
+    tool = lib.get("T1")
+    mv = toolpath.helical_hole(20.0, 20.0, 11.0, tool, [25.0], cfg)
     first = next(m for m in mv if m.kind == RAPID)
     r = abs(first.x - 20.0)
     assert abs(r - 2.6496) < 0.02, f"R={r}"
@@ -147,9 +153,10 @@ def test_p7_pass_depths():
 
 # P8 区域内顺序（每角先通孔全部层再沉孔） ------------------------------------
 
-def test_p8_intra_location_order(job1: CamJob):
+def test_p8_intra_location_order(job1):
+    board, cfg, lib = job1
     prev: dict[str, list[str]] = {}
-    for f in job1.ordered:
+    for f in board.ordered:
         kinds = prev.setdefault(f.location_id, [])
         if f.kind == COUNTERBORE and THROUGH_HOLE in kinds:
             continue  # 正常：孔后沉孔
@@ -164,13 +171,14 @@ def test_p8_intra_location_order(job1: CamJob):
 # P9 口袋偏置（刀心框 104.8×154.8） -----------------------------------------
 
 def test_p9_pocket_offset():
-    job = CamJob(GOLDEN_CFG())
-    job.load(DXF2)
+    cfg = GOLDEN_CFG()
+    board = load_board(DXF2, cfg)
     # 找到 110×160 槽
-    pocket = next(f for f in job.result.features if f.kind == RECT_POCKET)
-    c = next(c for c in job.result.contours if c.id == pocket.contour_id)
-    tool = job.lib.get("T1")
-    mv = toolpath.pocket_moves(c.pts, [], tool, [10.0], job.cfg)
+    pocket = next(f for f in board.result.features if f.kind == RECT_POCKET)
+    c = next(c for c in board.result.contours if c.id == pocket.contour_id)
+    lib = ToolLibrary()
+    tool = lib.get("T1")
+    mv = toolpath.pocket_moves(c.pts, [], tool, [10.0], cfg)
     xs = [m.x for m in mv if m.x is not None]
     ys = [m.y for m in mv if m.y is not None]
     w = max(xs) - min(xs)
@@ -181,8 +189,9 @@ def test_p9_pocket_offset():
 
 # P10 后处理文本格式 ---------------------------------------------------------
 
-def test_p10_post_format(job1: CamJob, tmp_path):
-    written = job1.export_by_tool(tmp_path, "t")
+def test_p10_post_format(job1, tmp_path):
+    board, cfg, lib = job1
+    written = export_by_tool(board, tmp_path, lib, cfg, basename="t")
     assert "T1" in written
     text = Path(written["T1"]).read_bytes().decode("ascii")
     assert text.startswith("%\r\n \r\n")
@@ -210,8 +219,9 @@ def test_p11_gbk_layer():
 
 # P0 全文件拓扑对比（领跑1 / 领跑2） -----------------------------------------
 
-def test_p0_topology_lingpao1(job1: CamJob, tmp_path):
-    written = job1.export_by_tool(tmp_path, "t")
+def test_p0_topology_lingpao1(job1, tmp_path):
+    board, cfg, lib = job1
+    written = export_by_tool(board, tmp_path, lib, cfg, basename="t")
     gold = parse_cnc(str(GOLD1))
     gen = parse_cnc(written["T1"])
     matched, total, diffs = compare(gold, gen)
@@ -219,10 +229,10 @@ def test_p0_topology_lingpao1(job1: CamJob, tmp_path):
 
 
 def test_p0_topology_lingpao2(tmp_path):
-    job = CamJob(GOLDEN_CFG())
-    job.load(DXF2)
-    job.sort()
-    written = job.export_by_tool(tmp_path, "t")
+    cfg = GOLDEN_CFG()
+    board = load_board(DXF2, cfg)
+    sort_board(board, "around")
+    written = export_by_tool(board, tmp_path, ToolLibrary(), cfg, basename="t")
     gold = parse_cnc(str(GOLD2))
     gen = parse_cnc(written["T1"])
     matched, total, diffs = compare(gold, gen)
@@ -281,22 +291,23 @@ def test_p12b_parallel_island_lift():
 
 def test_p12c_parallel_dispatch_and_stepover_mm():
     """gen_feature_moves 分发平行清槽；stepover_mm 绝对行距优先、Y 向走刀。"""
-    job = CamJob(GOLDEN_CFG())
-    job.load(DXF2)
-    pocket = next(f for f in job.result.features if f.kind == RECT_POCKET)
+    cfg = GOLDEN_CFG()
+    board = load_board(DXF2, cfg)
+    lib = ToolLibrary()
+    pocket = next(f for f in board.result.features if f.kind == RECT_POCKET)
     pocket.params.strategy = PARALLEL_POCKET
     pocket.params.depth = 10.0
     pocket.params.n_passes = 1
     pocket.params.stepover_mm = 2.0          # 绝对行距 2mm
     pocket.params.parallel_axis = "Y"        # 走刀沿 Y，行沿 X 分布
-    c = next(c for c in job.result.contours if c.id == pocket.contour_id)
-    tool = job.lib.get("T1")
-    mv = toolpath.gen_feature_moves(pocket, c, job.result.contours, tool, job.cfg)
+    c = next(c for c in board.result.contours if c.id == pocket.contour_id)
+    tool = lib.get("T1")
+    mv = toolpath.gen_feature_moves(pocket, c, board.result.contours, tool, cfg)
     feeds = [m for m in mv if m.kind == FEED]
     assert feeds, "未生成平行清槽刀路"
 
     # 关闭内壁精修 → 纯扫描：110×160 槽可达 x∈[163.6,268.4]，行距 2mm → 54 行
-    mv2 = toolpath.parallel_moves(c.pts, [], tool, [10.0], job.cfg,
+    mv2 = toolpath.parallel_moves(c.pts, [], tool, [10.0], cfg,
                                   axis="Y", stepover=2.0, wall_trim=False)
     feeds2 = [m for m in mv2 if m.kind == FEED]
     xs = sorted({round(m.x, 2) for m in feeds2 if m.x is not None})
@@ -306,7 +317,7 @@ def test_p12c_parallel_dispatch_and_stepover_mm():
 
     # 默认 wall_trim=True：每层扫描后绕边界一圈；精修环起点 = 离扫描终点
     # 最近的边界顶点（本例扫描止于右下 → 从右下角切入并闭合，不再回左下）
-    mv3 = toolpath.parallel_moves(c.pts, [], tool, [10.0], job.cfg,
+    mv3 = toolpath.parallel_moves(c.pts, [], tool, [10.0], cfg,
                                   axis="Y", stepover=2.0, wall_trim=True)
     n_trim = sum(1 for m in mv3 if m.kind == FEED)
     assert n_trim >= len(feeds2) + 4, "内壁精修环缺失"

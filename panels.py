@@ -5,7 +5,8 @@ from __future__ import annotations
 import tkinter as tk
 from tkinter import ttk
 
-from model import (Feature, Contour, FeatureParams, ToolLibrary, JobConfig,
+from model import (Feature, Contour, FeatureParams, ToolLibrary,
+                   RuleParams,
                    THROUGH_HOLE, COUNTERBORE, DRILL, CIRCULAR_POCKET,
                    RECT_POCKET, POCKET, ON_VECTOR, OUTLINE, UNKNOWN,
                    SPIRAL, DIRECT_PLUNGE, OFFSET_POCKET, PARALLEL_POCKET,
@@ -276,10 +277,9 @@ class LeftViews(ttk.Notebook):
 class ParamsPanel(ttk.Frame):
     """右侧参数面板：当前选中（多选时批量写）。"""
 
-    def __init__(self, master, lib: ToolLibrary, cfg: JobConfig):
+    def __init__(self, master, lib: ToolLibrary):
         super().__init__(master, padding=8)
         self.lib = lib
-        self.cfg = cfg
         self.features: list[Feature] = []
 
         ttk.Label(self, text="参数（选中特征）", font=("Segoe UI", 10, "bold")
@@ -549,32 +549,36 @@ class ParamsPanel(ttk.Frame):
                              vector_side=vector_side,
                              contour_side=contour_side)
 
+    def _write_params(self, targets: list[Feature], p: FeatureParams):
+        """统一参数应用入口：把表单参数写到目标特征列表。
+
+        9 个规则级工艺字段经 RuleParams.onto 一次写入（全项目唯一逐字段
+        赋值点，杜绝 018 式漏抄）；enabled/vector_side/contour_side 是
+        UI-only 字段（不进规则集），在此单独写。
+        """
+        rp = RuleParams(tool=p.tool_id, depth=p.depth, n_passes=p.n_passes,
+                        stepdown=p.stepdown, strategy=p.strategy,
+                        stepover_factor=p.stepover_factor,
+                        stepover_mm=p.stepover_mm,
+                        parallel_axis=p.parallel_axis,
+                        pocket_direction=p.pocket_direction)
+        for f in targets:
+            rp.onto(f.params)
+            f.params.enabled = p.enabled            # UI-only
+            f.params.vector_side = p.vector_side    # UI-only
+            f.params.contour_side = p.contour_side  # UI-only
+
     def _apply(self):
-        """应用到选中：把表单参数写到当前选中特征（多选=批量）。
-        字段清单必须与 _apply_group 保持完全一致（12 个）。"""
+        """应用到选中：把表单参数写到当前选中特征（多选=批量）。"""
         p = self._collect()
         if p is None or not self.features:
             return
-        for f in self.features:
-            f.params.tool_id = p.tool_id
-            f.params.depth = p.depth
-            f.params.n_passes = p.n_passes
-            f.params.stepdown = p.stepdown
-            f.params.strategy = p.strategy
-            f.params.enabled = p.enabled
-            f.params.stepover_factor = p.stepover_factor
-            f.params.stepover_mm = p.stepover_mm
-            f.params.parallel_axis = p.parallel_axis
-            f.params.pocket_direction = p.pocket_direction
-            f.params.vector_side = p.vector_side
-            f.params.contour_side = p.contour_side
+        self._write_params(self.features, p)
         if self.on_change:
             self.on_change()
 
     def _apply_group(self):
-        """应用到全组：同 group_key 的全部特征（跨板）统一写参数。
-        字段清单必须与 _apply 保持完全一致（12 个）——两处循环各自维护，
-        一边加字段另一边忘了就会串参（018：曾漏 pocket_direction）。"""
+        """应用到全组：同 group_key 的全部特征（跨板）统一写参数。"""
         if not self.features:
             return
         groups = {f.group_key for f in self.features}
@@ -583,19 +587,6 @@ class ParamsPanel(ttk.Frame):
             return
         # 找同组全部
         all_fs = getattr(self, "_all_features", [])
-        for f in all_fs:
-            if f.group_key in groups:
-                f.params.tool_id = p.tool_id
-                f.params.depth = p.depth
-                f.params.n_passes = p.n_passes
-                f.params.stepdown = p.stepdown
-                f.params.strategy = p.strategy
-                f.params.enabled = p.enabled
-                f.params.stepover_factor = p.stepover_factor
-                f.params.stepover_mm = p.stepover_mm
-                f.params.parallel_axis = p.parallel_axis
-                f.params.pocket_direction = p.pocket_direction
-                f.params.vector_side = p.vector_side
-                f.params.contour_side = p.contour_side
+        self._write_params([f for f in all_fs if f.group_key in groups], p)
         if self.on_change:
             self.on_change()

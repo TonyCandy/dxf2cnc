@@ -86,7 +86,7 @@ def point_in_ring(pt: tuple[float, float], ring: list[tuple[float, float]]) -> b
 # ----------------------------------------------------------------------------
 
 def discretize_circle(cx: float, cy: float, r: float,
-                      chord_error: float = 0.05,
+                      chord_error: float = 0.01,
                       start_angle: float = math.pi,
                       ccw: bool = True) -> list[tuple[float, float]]:
     """整圆折线。起点角默认 π（圆心左侧），逆时针，闭合回起点。
@@ -110,7 +110,7 @@ def discretize_circle(cx: float, cy: float, r: float,
 
 
 def discretize_arc(cx: float, cy: float, r: float,
-                   a0: float, a1: float, chord_error: float = 0.05
+                   a0: float, a1: float, chord_error: float = 0.01
                    ) -> list[tuple[float, float]]:
     """圆弧折线（含两端点，不重复）。"""
     if r <= 0:

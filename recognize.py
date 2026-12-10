@@ -9,7 +9,8 @@ import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from model import (Contour, Feature, FeatureParams, JobConfig,
+from model import (Contour, Feature, FeatureParams, JobConfig, RuleParams,
+                   filter_keys,
                    THROUGH_HOLE, COUNTERBORE, DRILL, CIRCULAR_POCKET,
                    RECT_POCKET, POCKET, ON_VECTOR, OUTLINE, UNKNOWN,
                    SPIRAL, OFFSET_POCKET, CONTOUR)
@@ -23,43 +24,120 @@ from io_dxf import (DxfData, ROLE_DRILL, ROLE_TOOL, ROLE_SECTION,
 # 规则配置（rules.json）
 # ----------------------------------------------------------------------------
 
+def hole_params_defaults() -> RuleParams:
+    """孔规则默认加工参数（与历史 HoleRule 字段默认一致）。"""
+    return RuleParams(depth=25.0, n_passes=3)
+
+
+def layer_params_defaults() -> RuleParams:
+    """图层默认加工参数（与历史 LayerDefault 字段默认一致）。"""
+    return RuleParams(depth=0.0, n_passes=None, strategy=OFFSET_POCKET)
+
+
+def _rule_params_from_json(d: dict | None) -> RuleParams:
+    """JSON → RuleParams：多余字段过滤并告警，不崩溃（旧文件兼容）。"""
+    return RuleParams(**filter_keys(RuleParams, dict(d or {})))
+
+
+def split_params(d: dict) -> tuple[dict, dict]:
+    """把规则 JSON 条目拆成 (匹配条件, RuleParams 字典)。
+
+    新嵌套格式：params 键内含加工参数；旧平铺格式：加工参数混在顶层，
+    按 RuleParams 字段名自动迁出。
+    """
+    d = dict(d)
+    pd = d.pop("params", None)
+    if pd is None:
+        pd = {k: d.pop(k) for k in RuleParams.json_fields() if k in d}
+    return d, dict(pd or {})
+
+
 @dataclass
 class HoleRule:
+    """孔规则 = 匹配条件（直径 + 孔类型）+ 加工参数（RuleParams）。"""
     diameter: float
     kind: str = THROUGH_HOLE
-    tool: str = "T1"
-    depth: float = 25.0
-    n_passes: int | None = 3
-    stepdown: float = 0.0
-    strategy: str = SPIRAL
-    stepover_factor: float = 0.9            # 行距系数（×刀径），偏置/平行清槽
-    stepover_mm: float | None = None        # 绝对行距 mm；非 None 时优先于系数
-    parallel_axis: str = "X"                # 平行清槽走刀方向：X / Y
-    pocket_direction: str = "outside_in"    # 偏置清槽起刀：outside_in 外→内 / inside_out 内→外
+    params: RuleParams = field(default_factory=hole_params_defaults)
 
 
 @dataclass
 class LayerDefault:
-    depth: float = 0.0
-    n_passes: int | None = None
-    strategy: str = OFFSET_POCKET
-    tool: str = "T1"
-    stepover_factor: float = 0.9
-    stepover_mm: float | None = None
-    parallel_axis: str = "X"
-    pocket_direction: str = "outside_in"
+    """图层默认规则 = 加工参数（图层名作为 dict 键，不占字段）。"""
+    params: RuleParams = field(default_factory=layer_params_defaults)
+
+
+# rules.json 加载告警暂存（normalize/解析失败的问题清单）。
+# GUI 状态栏启动回放后清空——warnings.warn 走 stderr，pythonw 下不可见，
+# 故以本清单为 GUI 可见性的唯一来源。
+RULES_ISSUES: list[str] = []
+
+
+def _normalize_rules_data(data) -> tuple[dict, list[str]]:
+    """rules.json 结构归一（返回安全 data）+ 问题清单。
+
+    与其"校验后只告警"，不如把坏数据归一成合法形状：
+    非 dict 顶层 → 置空、standard_holes 非 list（含 null）→ 置空、
+    坏条目剔除、数字字段坏值回默认——保证 Rules.load 的循环
+    永不因脏数据崩溃（历史：{"standard_holes": null} → TypeError）。"""
+    problems: list[str] = []
+    if not isinstance(data, dict):
+        if data is not None:
+            problems.append("rules.json 顶层应为对象，已按空配置处理")
+        return {"standard_holes": [], "layer_defaults": {}}, problems
+    holes = data.get("standard_holes")
+    if not isinstance(holes, list):
+        if "standard_holes" in data:
+            problems.append("standard_holes 应为数组，已置空")
+        data["standard_holes"] = []
+    else:
+        keep: list = []
+        for i, h in enumerate(holes):
+            if not isinstance(h, dict):
+                problems.append(f"standard_holes[{i}] 应为对象，已剔除")
+            elif isinstance(h.get("diameter"), bool) \
+                    or not isinstance(h.get("diameter"), (int, float)):
+                problems.append(f"standard_holes[{i}].diameter 应为数字，已剔除")
+            else:
+                keep.append(h)
+        data["standard_holes"] = keep
+    lds = data.get("layer_defaults")
+    if not isinstance(lds, dict):
+        if "layer_defaults" in data:
+            problems.append("layer_defaults 应为对象，已置空")
+        data["layer_defaults"] = {}
+    else:
+        num_fields = ("depth", "stepdown", "stepover_factor", "stepover_mm")
+        defaults = RuleParams()
+        for k in list(lds.keys()):
+            v = lds[k]
+            if not isinstance(v, dict):
+                problems.append(f"layer_defaults['{k}'] 应为对象，已剔除")
+                del lds[k]
+                continue
+            pd = v.get("params")
+            pd = pd if isinstance(pd, dict) else v
+            for f in num_fields:
+                val = pd.get(f)
+                if isinstance(val, bool) or (
+                        val is not None and not isinstance(val, (int, float))):
+                    dv = getattr(defaults, f)
+                    problems.append(
+                        f"layer_defaults['{k}'].{f} 应为数字，已取默认 {dv:g}")
+                    pd[f] = dv
+    return data, problems
 
 
 @dataclass
 class Rules:
     standard_holes: list[HoleRule] = field(default_factory=lambda: [
-        HoleRule(11.0, THROUGH_HOLE, "T1", 25.0, 3),
-        HoleRule(23.0, COUNTERBORE, "T1", 4.0, 1),
-        HoleRule(5.5, DRILL, "T2", 15.0, stepdown=5.0),
+        HoleRule(11.0, THROUGH_HOLE),
+        HoleRule(23.0, COUNTERBORE, RuleParams(depth=4.0, n_passes=1)),
+        HoleRule(5.5, DRILL, RuleParams(tool="T2", depth=15.0,
+                                        n_passes=3, stepdown=5.0)),
     ])
     layer_defaults: dict[str, LayerDefault] = field(default_factory=lambda: {
-        "T01": LayerDefault(depth=3.0, n_passes=1, tool="T1"),
-        "T02": LayerDefault(depth=10.0, n_passes=2, tool="T1"),
+        "T01": LayerDefault(RuleParams(depth=3.0, n_passes=1)),
+        "T02": LayerDefault(RuleParams(depth=10.0, n_passes=2)),
     })
 
     @staticmethod
@@ -67,10 +145,24 @@ class Rules:
         p = Path(path)
         if not p.exists():
             return Rules()
-        data = json.loads(p.read_text(encoding="utf-8"))
-        holes = [HoleRule(**h) for h in data.get("standard_holes", [])]
-        layers = {k: LayerDefault(**v) for k, v in data.get("layer_defaults", {}).items()}
-        return Rules(standard_holes=holes or Rules().standard_holes, layer_defaults=layers)
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            data, problems = _normalize_rules_data(data)
+            RULES_ISSUES.extend(problems)
+            holes = []
+            for h in data["standard_holes"]:
+                cond, pd = split_params(h)
+                holes.append(HoleRule(**filter_keys(HoleRule, cond),
+                                      params=_rule_params_from_json(pd)))
+            layers = {}
+            for k, v in data["layer_defaults"].items():
+                _, pd = split_params(v)
+                layers[k] = LayerDefault(params=_rule_params_from_json(pd))
+            return Rules(standard_holes=holes or Rules().standard_holes,
+                         layer_defaults=layers)
+        except Exception as e:  # noqa: BLE001 —— 坏文件不阻塞启动
+            RULES_ISSUES.append(f"rules.json 加载失败: {e}")
+            return Rules()
 
     def match_hole(self, d: float, snap: float = 0.15) -> HoleRule | None:
         best = None
@@ -194,38 +286,17 @@ def recognize(data: DxfData, cfg: JobConfig | None = None,
 
             if rule is not None and rule.kind == THROUGH_HOLE:
                 # R1 通孔
-                p = FeatureParams(tool_id=rule.tool, depth=rule.depth,
-                                  n_passes=rule.n_passes, stepdown=rule.stepdown,
-                                  strategy=rule.strategy,
-                                  stepover_factor=rule.stepover_factor,
-                                  stepover_mm=rule.stepover_mm,
-                                  parallel_axis=rule.parallel_axis,
-                                  pocket_direction=rule.pocket_direction)
-                new_feature(THROUGH_HOLE, c, p,
+                new_feature(THROUGH_HOLE, c, rule.params.onto(FeatureParams()),
                             f"φ{d:g} @ ({c.centroid[0]:.1f}, {c.centroid[1]:.1f})",
                             f"φ{d:g} 通孔")
             elif rule is not None and rule.kind == COUNTERBORE:
                 # R2 候选：等同心配对后再定（先记为 COUNTERBORE）
-                p = FeatureParams(tool_id=rule.tool, depth=rule.depth,
-                                  n_passes=rule.n_passes, stepdown=rule.stepdown,
-                                  strategy=rule.strategy,
-                                  stepover_factor=rule.stepover_factor,
-                                  stepover_mm=rule.stepover_mm,
-                                  parallel_axis=rule.parallel_axis,
-                                  pocket_direction=rule.pocket_direction)
-                new_feature(COUNTERBORE, c, p,
+                new_feature(COUNTERBORE, c, rule.params.onto(FeatureParams()),
                             f"φ{d:g} 沉孔 @ ({c.centroid[0]:.1f}, {c.centroid[1]:.1f})",
                             f"φ{d:g} 沉孔")
             elif rule is not None and rule.kind == DRILL:
                 # R3 钻孔
-                p = FeatureParams(tool_id=rule.tool, depth=rule.depth,
-                                  n_passes=rule.n_passes, stepdown=rule.stepdown,
-                                  strategy=rule.strategy,
-                                  stepover_factor=rule.stepover_factor,
-                                  stepover_mm=rule.stepover_mm,
-                                  parallel_axis=rule.parallel_axis,
-                                  pocket_direction=rule.pocket_direction)
-                new_feature(DRILL, c, p,
+                new_feature(DRILL, c, rule.params.onto(FeatureParams()),
                             f"φ{d:g} 钻孔 @ ({c.centroid[0]:.1f}, {c.centroid[1]:.1f})",
                             f"φ{d:g} 钻孔")
             else:
@@ -256,13 +327,7 @@ def recognize(data: DxfData, cfg: JobConfig | None = None,
             # 图层默认：精确按图层名匹配 rules.json layer_defaults
             ld = rules.layer_defaults.get(c.layer)
             if ld is not None:
-                p = FeatureParams(tool_id=ld.tool, depth=ld.depth,
-                                  n_passes=ld.n_passes, stepdown=0,
-                                  strategy=ld.strategy,
-                                  stepover_factor=ld.stepover_factor,
-                                  stepover_mm=ld.stepover_mm,
-                                  parallel_axis=ld.parallel_axis,
-                                  pocket_direction=ld.pocket_direction)
+                p = ld.params.onto(FeatureParams())
             else:
                 p = FeatureParams(strategy=OFFSET_POCKET)
             r_txt = f" R{c.corner_r:g}" if c.corner_r else ""
@@ -275,13 +340,7 @@ def recognize(data: DxfData, cfg: JobConfig | None = None,
             # R6 一般凹槽：非矩形闭环同样查图层默认规则（与矩形分支一致）
             ld = rules.layer_defaults.get(c.layer)
             if ld is not None:
-                p = FeatureParams(tool_id=ld.tool, depth=ld.depth,
-                                  n_passes=ld.n_passes, stepdown=0,
-                                  strategy=ld.strategy,
-                                  stepover_factor=ld.stepover_factor,
-                                  stepover_mm=ld.stepover_mm,
-                                  parallel_axis=ld.parallel_axis,
-                                  pocket_direction=ld.pocket_direction)
+                p = ld.params.onto(FeatureParams())
                 f = new_feature(POCKET, c, p,
                                 f"{c.layer} 凹槽 {c.area:.0f}mm² @ ({c.centroid[0]:.1f}, {c.centroid[1]:.1f})",
                                 f"{c.layer} 凹槽")

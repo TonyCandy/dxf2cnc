@@ -58,18 +58,18 @@
 
 ```
 ├── cnc_gui.py          # 入口：主窗、工具栏、导入/导出、.baoyuan 存取、规则集/刀具库对话框
-├── cam.py              # 管线：load → recognize → sort → moves_by_tool → export_by_tool
+├── cam.py              # 管线（无状态函数）：load_board → recognize → sort_board → moves_by_tool → export_by_tool；Board 板级状态容器（含板级 cfg/lib 快照）
 ├── io_dxf.py           # DXF 读取：编码回退、实体离散、图层角色分类、忽略层实体展开
 ├── geom.py             # 拼环（图层隔离）、形心/包含关系、弦高离散、shapely 偏置
-├── recognize.py        # R1–R9 识别规则、同心配对、外框标记、分组；规则集数据结构
-├── model.py            # 数据结构（Entity/Contour/Feature/Tool/JobConfig/Move/FeatureParams）
+├── recognize.py        # R1–R9 识别规则、同心配对、外框标记、分组；规则集数据结构（RuleParams 单一参数清单 + 归一容错）
+├── model.py            # 数据结构（Entity/Contour/Feature/Tool/JobConfig/Move/FeatureParams/RuleParams）
 ├── toolpath.py         # 刀轨生成：螺旋/直下/偏置/平行+内壁精修/轮廓/沿矢量；覆盖区计算
 ├── sort.py             # 站内优先级 + 绕板/按刀/就近/手动排序
 ├── post_baoyuan.py     # 后处理：Move[] → CNC 文本
 ├── canvas_view.py      # 画布：缩放平移、标注排布、方向箭头、刀路与覆盖区预览、忽略层
 ├── panels.py           # 左侧三标签 + 参数面板 + 右键菜单
 ├── tests/              # pytest 回归（识别/排序/刀轨/后处理/黄金对比）
-├── config/             # tools.json 刀具库、rules.json 识别规则
+├── config/             # tools.json 刀具库、rules.json 识别规则、rules.schema.json 字段契约、rules文件编写.md 编写指南
 ├── 启动.bat            # 双击启动（python cnc_gui.py）
 └── 启动隐藏.vbs        # 无窗口启动
 ```
@@ -95,7 +95,7 @@ python cnc_gui.py
 ## 配置说明
 
 - `config/tools.json`：刀具库（id/number/diameter/type/spindle/plunge_f/feed_f/max_stepdown/stepover_factor/usage），GUI「刀具库」可视化编辑
-- `config/rules.json`：标准孔径表、图层忽略/角色规则（忽略层/钻孔层/刀号层/剖面层；直径图层名支持 `φ`/`𝛟`/`Φ`/`ｆ`/`⌀`）、图层默认深度（按图层名精确匹配），GUI「规则集」可视化编辑
+- `config/rules.json`：标准孔径表、图层忽略/角色规则（忽略层/钻孔层/刀号层/剖面层；直径图层名支持 `φ`/`𝛟`/`Φ`/`ｆ`/`⌀`）、图层默认深度（按图层名精确匹配），GUI「规则集」可视化编辑；条目为"匹配条件 + params 对象"嵌套格式（兼容旧平铺格式自动迁移），顶部 `$schema` 关联 [rules.schema.json](config/rules.schema.json) 供编辑器补全；加载时未知字段忽略并告警、坏结构自动降级不崩溃（告警显示在状态栏）。编写指南见 [rules文件编写.md](config/rules文件编写.md)
 
 ## 已知限制
 

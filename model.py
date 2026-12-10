@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field, asdict, fields as dc_fields
 from pathlib import Path
 
 # ----------------------------------------------------------------------------
@@ -104,8 +104,6 @@ class FeatureParams:
     allowance: float = 0.0           # 余量：正=少切，负=过切
     approach_z: float | None = None  # 直下刀模式的 G0 接近高度（如 Z1）
     enabled: bool = True
-    feed_override: float | None = None
-    plunge_override: float | None = None
 
     def pass_depths(self) -> list[float]:
         """按 stepdown 或 n_passes 计算每层 Z 深（正数递增到 depth）。"""
@@ -122,6 +120,64 @@ class FeatureParams:
                 ds.append(round(z, 4))
             return ds
         return [self.depth]
+
+
+# 规则可指定的加工参数全集——全项目唯一的工艺参数字段清单。
+# HoleRule / LayerDefault 复用本类（匹配条件 + params: RuleParams），
+# GUI 应用参数经 onto() 写入 FeatureParams，禁止在别处逐字段抄写。
+@dataclass
+class RuleParams:
+    tool: str = "T1"
+    depth: float = 0.0
+    n_passes: int | None = None
+    stepdown: float = 0.0
+    strategy: str = SPIRAL
+    stepover_factor: float = 0.9
+    stepover_mm: float | None = None
+    parallel_axis: str = "X"
+    pocket_direction: str = "outside_in"
+
+    def onto(self, p: "FeatureParams") -> "FeatureParams":
+        """把规则参数写到 FeatureParams 上——全项目唯一的逐字段赋值点。
+        enabled/vector_side/contour_side 属 UI-only 字段，不进规则集，
+        由 GUI 参数面板单独写。"""
+        p.tool_id = self.tool
+        p.depth = self.depth
+        p.n_passes = self.n_passes
+        p.stepdown = self.stepdown
+        p.strategy = self.strategy
+        p.stepover_factor = self.stepover_factor
+        p.stepover_mm = self.stepover_mm
+        p.parallel_axis = self.parallel_axis
+        p.pocket_direction = self.pocket_direction
+        return p
+
+    @classmethod
+    def json_fields(cls) -> tuple[str, ...]:
+        """rules.json 白名单自动生成（禁止手写字符串元组）。"""
+        return tuple(f.name for f in dc_fields(cls))
+
+
+# ** 展开防御的忽略字段告警暂存（GUI 回放/弹窗后清空）。
+# warnings.warn 走 stderr，pythonw（打包发布）下不可见，故另存清单。
+FILTER_ISSUES: list[str] = []
+
+
+def filter_keys(cls, d: dict) -> dict:
+    """按 dataclass 字段过滤 dict，多余 key 忽略并告警（不抛异常）。
+
+    用于 rules.json / tools.json / .baoyuan 的 ** 展开前的防御：
+    旧快照残留已删除字段（如 feed_override）或新版本字段时，
+    旧代码读取不再 TypeError 崩溃。
+    """
+    names = {f.name for f in dc_fields(cls)}
+    extra = set(d) - names
+    if extra:
+        msg = f"{cls.__name__} 忽略未知字段: {sorted(extra)}"
+        import warnings
+        warnings.warn(msg)
+        FILTER_ISSUES.append(msg)
+    return {k: v for k, v in d.items() if k in names}
 
 
 @dataclass
@@ -166,7 +222,8 @@ class Tool:
     @staticmethod
     def load_library(path: str | Path) -> list["Tool"]:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
-        return [Tool(**t) for t in data["tools"]]
+        # 旧 tools.json 残留已删除字段时过滤告警，不崩溃
+        return [Tool(**filter_keys(Tool, t)) for t in data["tools"]]
 
     @staticmethod
     def default_library() -> list["Tool"]:
