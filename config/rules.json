@@ -38,6 +38,19 @@
       "stepover_mm": null,
       "parallel_axis": "X",
       "pocket_direction": "outside_in"
+    },
+    {
+      "diameter": 10.0,
+      "kind": "DRILL",
+      "tool": "T2",
+      "depth": 20.0,
+      "n_passes": null,
+      "stepdown": 10.0,
+      "strategy": "spiral",
+      "stepover_factor": 0.9,
+      "stepover_mm": null,
+      "parallel_axis": "X",
+      "pocket_direction": "outside_in"
     }
   ],
   "layer_defaults": {
