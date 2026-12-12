@@ -132,6 +132,8 @@ class RuleParams:
     n_passes: int | None = None
     stepdown: float = 0.0
     strategy: str = SPIRAL
+    climb: bool = True               # 顺铣
+    contour_side: str = "auto"       # 轮廓刀位：auto 自动(外框外/内部内) / inside / outside
     stepover_factor: float = 0.9
     stepover_mm: float | None = None
     parallel_axis: str = "X"
@@ -139,13 +141,15 @@ class RuleParams:
 
     def onto(self, p: "FeatureParams") -> "FeatureParams":
         """把规则参数写到 FeatureParams 上——全项目唯一的逐字段赋值点。
-        enabled/vector_side/contour_side 属 UI-only 字段，不进规则集，
+        enabled/vector_side 属 UI-only 字段，不进规则集，
         由 GUI 参数面板单独写。"""
         p.tool_id = self.tool
         p.depth = self.depth
         p.n_passes = self.n_passes
         p.stepdown = self.stepdown
         p.strategy = self.strategy
+        p.climb = self.climb
+        p.contour_side = self.contour_side
         p.stepover_factor = self.stepover_factor
         p.stepover_mm = self.stepover_mm
         p.parallel_axis = self.parallel_axis

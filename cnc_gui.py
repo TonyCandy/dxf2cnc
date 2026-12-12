@@ -25,7 +25,8 @@ from model import (JobConfig, Tool, ToolLibrary, Feature, Move, RuleParams,
                    filter_keys, FILTER_ISSUES,
                    THROUGH_HOLE, DRILL, COUNTERBORE, RECT_POCKET, POCKET,
                    CIRCULAR_POCKET,
-                   SPIRAL, VECTOR_CUT, OFFSET_POCKET, PARALLEL_POCKET)
+                   SPIRAL, VECTOR_CUT, OFFSET_POCKET, PARALLEL_POCKET,
+                   CONTOUR)
 from io_dxf import ROLE_IGNORE
 from recognize import (Rules, HoleRule, LayerDefault, split_params,
                        hole_params_defaults, layer_params_defaults,
@@ -40,6 +41,35 @@ def _lib_signature(lib) -> tuple:
     """刀具库签名（id+直径+切削F），混选时对比快照与全局是否一致。"""
     return tuple(sorted((t.id, round(t.diameter, 4), round(t.feed_f, 1))
                         for t in lib.tools.values()))
+
+
+def _collect_export_problems(features, contours, lib, stock_thickness,
+                             prefix: str = "") -> list[str]:
+    """导出前检查：无深度 / 深度超板厚 / 刀径过大。
+
+    返回带定位前缀的问题列表，空列表 = 可导出。纯函数，不改任何入参。
+    每条文案含「prefix + 特征名 + 序号(order)」，好找。
+    """
+    problems: list[str] = []
+    for f in features:
+        if not f.params.enabled:
+            continue
+        loc = f"{prefix}{f.label}"
+        if f.order:
+            loc += f"（序 {f.order}）"
+        if f.params.depth <= 0:
+            problems.append(f"{loc}：无深度")
+        elif f.params.depth > stock_thickness + 1e-9:   # 1e-9 防浮点边界误报
+            problems.append(
+                f"{loc}：深度超板厚（{f.params.depth:.2f} > "
+                f"{stock_thickness:.2f}），检查工序深度设置")
+        tool = lib.tools.get(f.params.tool_id)
+        ct = next((c for c in contours if c.id == f.contour_id), None)
+        if tool and ct and ct.is_circle and ct.diameter:
+            if tool.diameter > ct.diameter - 0.2:
+                problems.append(
+                    f"{loc}：刀径过大（需要 ≤φ{ct.diameter - 0.2:.1f}）")
+    return problems
 
 
 # ----------------------------------------------------------------------------
@@ -630,20 +660,12 @@ class App(tk.Tk):
             messagebox.showinfo("提示", "请先打开 DXF")
             return
         b = self.current
-        # ---- 导出前检查 ----
-        problems: list[str] = []
+        # ---- 导出前：先读输入框最新板厚/回零，再统一检查 ----
+        self._read_stock_inputs()
         lib = self.lib
-        for f in b.result.features:
-            if not f.params.enabled:
-                continue
-            if f.params.depth <= 0:
-                problems.append(f"无深度：{f.label}")
-            tool = lib.tools.get(f.params.tool_id)
-            ct = next((c for c in b.result.contours
-                       if c.id == f.contour_id), None)
-            if tool and ct and ct.is_circle and ct.diameter:
-                if tool.diameter > ct.diameter - 0.2:
-                    problems.append(f"刀径过大：{f.label} 需要 ≤φ{ct.diameter - 0.2:.1f}")
+        problems = _collect_export_problems(
+            b.result.features, b.result.contours, lib,
+            self.cfg.stock_thickness, prefix=f"[{b.name}] ")
         if problems:
             messagebox.showwarning("导出检查未通过", "\n".join(problems[:10]))
             return
@@ -684,21 +706,15 @@ class App(tk.Tk):
             return
         strategy = self._sort_names.get(self._sort_var.get(), "around")
         lib = self.lib
-        # ---- 每板导出前检查 ----
+        self._read_stock_inputs()
+        # ---- 每板导出前检查（统一走纯函数） ----
         problems: list[str] = []
         for b in self.boards:
             if not b.ordered:
                 sort_board(b, strategy)
-            for f in b.result.features:
-                if not f.params.enabled:
-                    continue
-                if f.params.depth <= 0:
-                    problems.append(f"[{b.name}] 无深度：{f.label}")
-                tool = lib.tools.get(f.params.tool_id)
-                ct = next((c for c in b.result.contours if c.id == f.contour_id), None)
-                if tool and ct and ct.is_circle and ct.diameter:
-                    if tool.diameter > ct.diameter - 0.2:
-                        problems.append(f"[{b.name}] 刀径过大：{f.label}")
+            problems.extend(_collect_export_problems(
+                b.result.features, b.result.contours, lib,
+                self.cfg.stock_thickness, prefix=f"[{b.name}] "))
         if problems:
             messagebox.showwarning("批量导出检查未通过", "\n".join(problems[:10]))
             return
@@ -920,7 +936,12 @@ class RuleTab(ttk.Frame):
                            ("depth", "深度 mm", "entry"),
                            ("n_passes", "分刀次数（空=按步距）", "entry"),
                            ("stepdown", "步距 mm（0=按次数）", "entry"),
+                           ("climb", "铣削方向", "combo",
+                            [("顺铣", "顺铣"), ("逆铣", "逆铣")]),
                            ("strategy", "策略", "combo", _RULE_STRATS),
+                           ("contour_side", "刀位", "combo",
+                            [("自动", "auto"), ("轮廓内侧", "inside"),
+                             ("轮廓外侧", "outside")]),
                            ("stepover_factor", "行距系数(×刀径)", "entry"),
                            ("stepover_mm", "行距 mm（空=用系数）", "entry"),
                            ("parallel_axis", "平行方向", "combo", [("X", "X"), ("Y", "Y")]),
@@ -935,7 +956,12 @@ class RuleTab(ttk.Frame):
                            ("depth", "深度 mm", "entry"),
                            ("n_passes", "分刀次数（空=按步距）", "entry"),
                            ("stepdown", "步距 mm（0=按次数）", "entry"),
+                           ("climb", "铣削方向", "combo",
+                            [("顺铣", "顺铣"), ("逆铣", "逆铣")]),
                            ("strategy", "策略", "combo", _RULE_STRATS),
+                           ("contour_side", "刀位", "combo",
+                            [("自动", "auto"), ("轮廓内侧", "inside"),
+                             ("轮廓外侧", "outside")]),
                            ("stepover_factor", "行距系数(×刀径)", "entry"),
                            ("stepover_mm", "行距 mm（空=用系数）", "entry"),
                            ("parallel_axis", "平行方向", "combo", [("X", "X"), ("Y", "Y")]),
@@ -1047,11 +1073,18 @@ class RuleTab(ttk.Frame):
             if code == d.get("pocket_direction"):
                 self.vars["pocket_direction"].set(cn)
                 break
+        self.vars["climb"].set("顺铣" if d.get("climb", True) else "逆铣")
+        for cn, code in [("自动", "auto"), ("轮廓内侧", "inside"),
+                         ("轮廓外侧", "outside")]:
+            if code == d.get("contour_side", "auto"):
+                self.vars["contour_side"].set(cn)
+                break
         self._update_strategy_rows()   # 按选中行策略显隐清槽子参数
 
     def _clear(self):
         defaults = {"kind": "通孔", "strategy": "螺旋下刀",
                     "tool": "T1", "stepdown": "0",
+                    "climb": "顺铣", "contour_side": "自动",
                     "stepover_factor": "0.9", "stepover_mm": "",
                     "parallel_axis": "X", "pocket_direction": "从外到内"}
         for key, *_ in self.fields:
@@ -1064,7 +1097,8 @@ class RuleTab(ttk.Frame):
                     "parallel_axis", "pocket_direction")
 
     def _update_strategy_rows(self):
-        """仅偏置/平行清槽显示行距/方向，其余策略隐藏（与主界面参数栏一致）。"""
+        """仅偏置/平行清槽显示行距/方向，仅轮廓显示刀位（与主界面参数栏一致）。
+        铣削方向为通用参数，任何策略都显示。"""
         code = dict(_RULE_STRATS).get(self.vars["strategy"].get(), SPIRAL)
         for key in self._POCKET_ONLY:
             label_w, input_w = self._rows[key]
@@ -1082,6 +1116,13 @@ class RuleTab(ttk.Frame):
             else:
                 label_w.grid_remove()
                 input_w.grid_remove()
+        label_w, input_w = self._rows["contour_side"]
+        if code == CONTOUR:
+            label_w.grid()
+            input_w.grid()
+        else:
+            label_w.grid_remove()
+            input_w.grid_remove()
 
     def _collect(self) -> dict | None:
         d: dict = {}
@@ -1108,6 +1149,10 @@ class RuleTab(ttk.Frame):
                 raise ValueError("分刀次数需 ≥ 1")
             d["strategy"] = dict(_RULE_STRATS).get(
                 self.vars["strategy"].get(), SPIRAL)
+            d["climb"] = self.vars["climb"].get() == "顺铣"
+            d["contour_side"] = dict([("自动", "auto"), ("轮廓内侧", "inside"),
+                                      ("轮廓外侧", "outside")]).get(
+                self.vars["contour_side"].get(), "auto")
             d["stepover_factor"] = float(self.vars["stepover_factor"].get() or 0.9)
             if not (0 < d["stepover_factor"] <= 2):
                 raise ValueError("行距系数需在 0~2 之间")

@@ -21,6 +21,80 @@ import geom
 
 
 # ----------------------------------------------------------------------------
+# 旋向标准（M3 主轴、右刃立铣刀、俯视 XY）：顺铣 = 材料在行进方向右侧。
+# outside 侧（外轮廓/外形）：顺铣 CW，逆铣 CCW；
+# inside 侧（内孔/内槽壁）：顺铣 CCW，逆铣 CW（对齐 ArtCAM 样例）。
+# ----------------------------------------------------------------------------
+
+def _ring_is_clockwise(side: str, climb: bool) -> bool:
+    """M3 主轴下，给定刀位/侧别与顺逆铣，返回闭合环是否应走顺时针。"""
+    return (side != "inside") == climb
+
+
+def _orient_ring(ring: list[tuple[float, float]], cw: bool
+                 ) -> list[tuple[float, float]]:
+    """把环整理成指定方向；面积符号与目标不符则反转；不改入参。"""
+    pts = list(ring)
+    if len(pts) < 3:
+        return pts
+    if (geom.polygon_area(pts + [pts[0]]) < 0.0) != cw:
+        pts.reverse()
+    return pts
+
+
+def _trim_rings(area,
+                climb: bool) -> list[tuple[list[tuple[float, float]], str]]:
+    """可达区域 → 定向后精修环 [(环, side)]：口袋墙=inside、岛屿边=outside。"""
+    polys = [area] if area.geom_type == "Polygon" else [
+        g for g in getattr(area, "geoms", [])
+        if g.geom_type == "Polygon" and g.area > 1e-9]
+    out: list[tuple[list[tuple[float, float]], str]] = []
+    for g in polys:
+        g = g.simplify(0.01)
+        rings_xy = [(g.exterior.coords, "inside")] + [
+            (h.coords, "outside") for h in g.interiors]
+        for coords, side in rings_xy:
+            pts = [(x, y) for x, y in coords]
+            if pts and pts[0] == pts[-1]:
+                pts = pts[:-1]
+            if len(pts) < 3:
+                continue
+            out.append((_orient_ring(pts, _ring_is_clockwise(side, climb)),
+                        side))
+    return out
+
+
+def _ring_start_nearest(pts: list[tuple[float, float]],
+                        p: tuple[float, float]
+                        ) -> list[tuple[float, float]]:
+    """闭合环从离 p 最近的边上一点起步：把 p 投影到各边（端点外夹紧），
+    取最近投影点 q 作为环首；相邻重合点去重；返回开口环（重复闭合点不加）。"""
+    if len(pts) < 3:
+        return list(pts)          # 退化环兜底：不是闭合环，原样返回不投影
+    n = len(pts)
+    best = (math.inf, 0, pts[0])
+    for i in range(n):
+        a, b = pts[i], pts[(i + 1) % n]
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        len2 = dx * dx + dy * dy
+        t = 0.0 if len2 <= 1e-18 else max(0.0, min(1.0,
+            ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2))
+        q = (a[0] + dx * t, a[1] + dy * t)
+        d = math.dist(p, q)
+        if d < best[0]:
+            best = (d, i, q)
+    _, i, q = best
+    out = [q]
+    for k in range(1, n + 1):
+        v = pts[(i + k) % n]
+        if math.dist(v, q) > 1e-9 and (not out or math.dist(out[-1], v) > 1e-9):
+            out.append(v)
+    if len(out) > 1 and math.dist(out[-1], q) < 1e-9:
+        out.pop()
+    return out
+
+
+# ----------------------------------------------------------------------------
 # 螺旋孔（φ11 / φ23 / 钻孔）
 # ----------------------------------------------------------------------------
 
@@ -173,8 +247,11 @@ def _link_route(p0, p1, tol_area, rings_ls):
 def pocket_offset_paths(ring: list[tuple[float, float]],
                         islands: list[list[tuple[float, float]]],
                         first_offset: float, stepover: float,
-                        max_rings: int = 50) -> list[list[tuple[float, float]]]:
-    """外→内逐圈偏置。返回每圈的点环（未定向）。"""
+                        max_rings: int = 50) -> list[tuple[
+                            list[tuple[float, float]], str]]:
+    """外→内逐圈偏置。返回 (点环, 侧别标签) 列表：exterior→"wall"（口袋墙，
+    材料在环外，inside 侧）；interiors→"island"（避让岛环，材料在岛内，
+    outside 侧）。"""
     outer = _pocket_poly(ring, islands)
     if outer.is_empty:
         return []
@@ -189,12 +266,12 @@ def pocket_offset_paths(ring: list[tuple[float, float]],
             break
         for g in geoms:
             pts = [(x, y) for x, y in g.exterior.coords]
-            paths.append(pts)
+            paths.append((pts, "wall"))
             # 内岛孔（环中有洞时，洞边也要走）
             for hole in g.interiors:
                 hp = [(x, y) for x, y in hole.coords]
                 if len(hp) >= 4:
-                    paths.append(hp)
+                    paths.append((hp, "island"))
         n += 1
         cur = cur.buffer(-stepover)
     return paths
@@ -206,7 +283,8 @@ def pocket_moves(ring: list[tuple[float, float]],
                  allowance_preset: float | None = None,
                  stepover: float | None = None,
                  direction: str = "outside_in",
-                 entry_mode: str = "nearest") -> list[Move]:
+                 entry_mode: str = "nearest",
+                 climb: bool = True) -> list[Move]:
     """口袋清除：每 Z 层重复同一组偏置环。stepover 显式指定时优先。
 
     direction：圈序——"outside_in"（默认，现网实机习惯：先大环后小环）/
@@ -214,6 +292,7 @@ def pocket_moves(ring: list[tuple[float, float]],
     entry_mode：圈间衔接——"nearest"（默认）每圈完整闭合后，下一圈起点旋到
     离本圈终点最近的顶点再整圈走刀；"min_xy" 恢复每圈最左下起点的旧行为
     （圈间易出现长斜拉，仅作兼容可选）。
+    climb：顺铣（默认，墙环 CCW / 岛环 CW，与现状一致）/ 逆铣（反向）。
     """
     overcut = cfg.pocket_overcut if allowance_preset is None else allowance_preset
     first_offset = tool.diameter / 2.0 - overcut
@@ -226,13 +305,13 @@ def pocket_moves(ring: list[tuple[float, float]],
     if direction == "inside_out":
         rings = list(reversed(rings))          # 内→外：小环在前
 
-    # 统一逆时针（与领跑孔方向一致）
+    # 旋向：墙环（inside 侧）顺铣 CCW；岛环（outside 侧）顺铣 CW；
+    # 逆铣整体反转（教科书标准，对齐 ArtCAM 样例）
     oriented: list[list[tuple[float, float]]] = []
-    for r in rings:
-        pts = r[:-1] if r[0] == r[-1] else r
-        if geom.polygon_area(pts + [pts[0]]) < 0:  # CW → 反转
-            pts = list(reversed(pts))
-        oriented.append(pts)
+    for pts, kind in rings:
+        pts = pts[:-1] if pts[0] == pts[-1] else pts
+        side = "outside" if kind == "island" else "inside"
+        oriented.append(_orient_ring(pts, _ring_is_clockwise(side, climb)))
 
     # 安全连刀预计算：可达区（首圈外边界所围，岛禁区=岛外扩 reach 已挖除）
     outer = _pocket_poly(ring, islands)
@@ -307,7 +386,7 @@ def parallel_moves(ring: list[tuple[float, float]],
                    tool: Tool, depths: list[float], cfg: JobConfig,
                    axis: str = "X", stepover: float | None = None,
                    allowance_preset: float | None = None,
-                   wall_trim: bool = True) -> list[Move]:
+                   wall_trim: bool = True, climb: bool = True) -> list[Move]:
     """平行清槽：按行距逐行扫描区域，偶数行正向、奇数行反向（zigzag）。
 
     无避让岛：按行 zigzag（与历史行为完全一致）。
@@ -316,8 +395,9 @@ def parallel_moves(ring: list[tuple[float, float]],
     连线落在刀心可达区内的端点；全不可直连时取最近端点，发射环节沿区域
     边界绕行，绕不通才抬刀——任何情况下禁止 FEED 斜穿避让岛。
     wall_trim=True：每层扫描完后沿区域边界（含岛屿边）绕一圈精修内壁；
-    精修环起点取离扫描终点最近的顶点（就近切入，不回区域左下角），
-    多环时按就近顺序连接。
+    环方向按 climb 定向（墙=inside、岛边=outside）；精修环起点 = 离
+    扫描终点最近的边投影点（就近切入，不隔着顶点绕圈），多环按环首
+    就近顺序连接。
     """
     from shapely.geometry import LineString
 
@@ -438,24 +518,9 @@ def parallel_moves(ring: list[tuple[float, float]],
         return out
 
     # 内壁精修环：每层扫描完后绕可达区域边界一圈（含岛屿边），清内壁。
-    # 开环存储、起点不在此固定——走刀时按"离当前刀位最近顶点"旋转（见下方循环）
-    trim_rings: list[list[tuple[float, float]]] = []
-    if wall_trim:
-        polys = [area] if area.geom_type == "Polygon" else [
-            g for g in getattr(area, "geoms", [])
-            if g.geom_type == "Polygon" and g.area > 1e-9]
-        for g in polys:
-            g = g.simplify(0.01) if hasattr(g, "simplify") else g
-            rings_xy = [g.exterior.coords] + [h.coords for h in g.interiors]
-            for coords in rings_xy:
-                pts = [(x, y) for x, y in coords]
-                if pts and pts[0] == pts[-1]:
-                    pts = pts[:-1]
-                if len(pts) < 3:
-                    continue
-                if geom.polygon_area(pts + [pts[0]]) < 0:   # CW → 统一逆时针
-                    pts = list(reversed(pts))
-                trim_rings.append(pts)
+    # 方向按 climb 定向（墙=inside、岛边=outside）；开环存储、起点不在此
+    # 固定——走刀时从"离当前刀位最近的边投影点"切入（见下方循环）
+    trim_rings = _trim_rings(area, climb) if wall_trim else []
 
     tol_area = area.buffer(0.05)   # 连接线落点容差（不得放宽，避免穿岛）
     rings_ls = _boundary_linestrings(area)
@@ -500,15 +565,16 @@ def parallel_moves(ring: list[tuple[float, float]],
         for si, rev in _plan_layer(entry):
             seg = list(reversed(all_segs[si])) if rev else all_segs[si]
             emit(seg, d, di)
-        # 2) 内壁精修环：多环就近排序，起点旋到离当前刀位最近顶点，整圈闭合
+        # 2) 内壁精修环：环首 = 离当前刀位最近的边投影点，从投影点就近切入，
+        #    多环按环首就近排序，整圈闭合
         if wall_trim and trim_rings:
-            pending = list(trim_rings)
+            pending = [_ring_start_nearest(pts, cur_xy)
+                       for pts, _side in trim_rings]
             while pending:
-                bi = min(range(len(pending)), key=lambda i: min(
-                    math.dist(cur_xy, p) for p in pending[i]))
+                bi = min(range(len(pending)),
+                         key=lambda i: math.dist(cur_xy, pending[i][0]))
                 pts = pending.pop(bi)
-                k = min(range(len(pts)), key=lambda j: math.dist(cur_xy, pts[j]))
-                emit(ensure_pts_closed(pts[k:] + pts[:k]), d, di)
+                emit(ensure_pts_closed(pts), d, di)
     if not first:
         moves.append(Move(RETRACT, z=cfg.safe_z))
     return moves
@@ -555,14 +621,18 @@ def ensure_pts_closed(pts: list[tuple[float, float]]) -> list[tuple[float, float
 
 def contour_moves(ring: list[tuple[float, float]], tool: Tool,
                   depths: list[float], cfg: JobConfig,
-                  side: str = "inside", allowance: float = 0.0) -> list[Move]:
-    """轮廓加工。side=inside 刀心向内偏 D/2；outside 向外。"""
+                  side: str = "inside", allowance: float = 0.0,
+                  climb: bool = True) -> list[Move]:
+    """轮廓加工。side=inside 刀心向内偏 D/2；outside 向外。
+    climb：顺铣（outside=CW / inside=CCW）/ 逆铣（反向）。
+    注意：shapely buffer 输出方向与输入环无关（恒 CW），故必须对偏置
+    结果显式定向，仅定向输入环无效。"""
     off = tool.diameter / 2.0 - allowance
     delta = -off if side == "inside" else off
     rings = geom.offset_closed_ring(ring, delta)
     if not rings:
         return []
-    pts0 = rings[0]
+    pts0 = _orient_ring(rings[0], _ring_is_clockwise(side, climb))
     moves = [Move(RAPID, x=pts0[0][0], y=pts0[0][1], z=cfg.safe_z)]
     for d in depths:
         moves.append(Move(PLUNGE, z=-d, f=tool.plunge_f))
@@ -641,7 +711,7 @@ def gen_feature_moves(feature: Feature, contour: Contour,
         # 走一圈（刀外沿恰到轮廓线）。圆孔已在上方 helical_hole 处理；
         # 非圆闭合轮廓（含螺旋切透的槽形）走内偏轮廓。轮廓外加工用 CONTOUR。
         return contour_moves(contour.pts, tool, depths, cfg,
-                             side="inside", allowance=0.0)
+                             side="inside", allowance=0.0, climb=p.climb)
 
     if p.strategy == DIRECT_PLUNGE:
         ap = p.approach_z if p.approach_z is not None else 1.0
@@ -655,10 +725,12 @@ def gen_feature_moves(feature: Feature, contour: Contour,
         if p.strategy == PARALLEL_POCKET:
             return parallel_moves(contour.pts, islands, tool, depths, cfg,
                                   axis=p.parallel_axis, stepover=sv,
-                                  allowance_preset=cfg.pocket_overcut - p.allowance)
+                                  allowance_preset=cfg.pocket_overcut - p.allowance,
+                                  climb=p.climb)
         return pocket_moves(contour.pts, islands, tool, depths, cfg,
                             allowance_preset=cfg.pocket_overcut - p.allowance,
-                            stepover=sv, direction=p.pocket_direction)
+                            stepover=sv, direction=p.pocket_direction,
+                            climb=p.climb)
 
     if p.strategy == CONTOUR and contour.closed:
         # 刀位：手动指定 inside/outside 优先；auto 按旧规则——
@@ -668,7 +740,7 @@ def gen_feature_moves(feature: Feature, contour: Contour,
         else:
             side = "outside" if contour.is_stock_outline else "inside"
         return contour_moves(contour.pts, tool, depths, cfg,
-                             side=side, allowance=p.allowance)
+                             side=side, allowance=p.allowance, climb=p.climb)
 
     if p.strategy == VECTOR_CUT:
         return vector_cut_moves(contour.pts, tool, depths, cfg,

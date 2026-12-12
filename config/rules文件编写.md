@@ -13,6 +13,8 @@
 | `tool` / `depth` | 刀号 / 总深 | 深度 >0 才会出刀路 |
 | `n_passes` / `stepdown` | 分几层 / 每层切深 | **二选一**：`n_passes: 2` = 2 层均分；`stepdown: 5.0` = 每层 5mm 切到底；都为 0/null = 一层切完 |
 | `strategy` | 刀路策略 | 小写：`spiral` / `direct` / `offset_pocket` / `parallel_pocket` / `contour` / `vector_cut`（直下刀是 `direct`，不是 `direct_plunge`） |
+| `climb` | 铣削方向 | `true` 顺铣（默认）/ `false` 逆铣；消费点：孔螺旋下刀旋向、偏置清槽墙/岛环定向、轮廓闭合偏置环定向（平行清槽/直下刀/沿矢量不读） |
+| `contour_side` | 轮廓刀位（仅 `contour` 策略有意义） | `auto` 自动（外框外切/内部图形内切，默认）/ `inside` 内侧 / `outside` 外侧 |
 | `stepover_factor` / `stepover_mm` | 行距系数（×刀径）/ 绝对行距 mm | 清槽类策略用；`stepover_mm` 非 null 时优先于系数 |
 | `parallel_axis` | 平行清槽走刀方向 | `X` / `Y` |
 | `pocket_direction` | 偏置清槽起刀方向 | `outside_in` 外→内 / `inside_out` 内→外 |
@@ -22,8 +24,8 @@
 **`layer_defaults`——图层默认参数，只对“矩形沉槽”等闭环槽生效**
 
 - 键名两种写法：`"T01"`（图层名叫 T01，自动按刀号层匹配）或图层原名（如 `"粗实线层"`）。查找顺序：先按图层名里的 `T+数字` 抽出 `"T01"` 查，查不到再按图层原名查
-- 值是 `params` 对象，字段与 `standard_holes` 条目的加工参数部分**完全一致**（对齐 [rules.schema.json](file:///e:/AI/AI编程/AI编程-dxf2cnc刀路trae/config/rules.schema.json) 的 `$defs.ruleParams`，共 9 个）：
-  `tool` / `depth` / `n_passes` / `stepdown` / `strategy` / `stepover_factor` / `stepover_mm` / `parallel_axis`（X|Y）/ `pocket_direction`（outside_in|inside_out）
+- 值是 `params` 对象，字段与 `standard_holes` 条目的加工参数部分**完全一致**（对齐 [rules.schema.json](file:///e:/AI/AI编程/AI编程-dxf2cnc刀路trae/config/rules.schema.json) 的 `$defs.ruleParams`，共 11 个）：
+  `tool` / `depth` / `n_passes` / `stepdown` / `strategy` / `climb`（true|false）/ `contour_side`（auto|inside|outside）/ `stepover_factor` / `stepover_mm` / `parallel_axis`（X|Y）/ `pocket_direction`（outside_in|inside_out）
   —— 这是 GUI 规则集窗体落盘后的扩展，早期版本只有 `depth`/`n_passes`/`strategy`/`tool` 四个字段，现以 schema 为准
 - **按图层匹配、不按尺寸**：同图层所有矩形共享一套参数，规则只认图层、不认尺寸和圆角（圆角 R 值只是几何检测结果，不参与匹配）
 

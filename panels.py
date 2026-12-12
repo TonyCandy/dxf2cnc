@@ -316,8 +316,15 @@ class ParamsPanel(ttk.Frame):
         self.ent_passes.pack(side=tk.LEFT, padx=(2, 6))
         rb2.pack(side=tk.LEFT)
         self.ent_stepdown.pack(side=tk.LEFT, padx=2)
+        # 铣削方向（通用：顺铣/逆铣；消费点：孔螺旋、偏置清槽、轮廓）
+        w = row(4, "铣削方向")
+        self.var_climb = tk.BooleanVar(value=True)
+        ttk.Radiobutton(w, text="顺铣", variable=self.var_climb,
+                        value=True).pack(side=tk.LEFT)
+        ttk.Radiobutton(w, text="逆铣", variable=self.var_climb,
+                        value=False).pack(side=tk.LEFT, padx=(6, 0))
         # 策略
-        w = row(4, "策略")
+        w = row(5, "策略")
         self.var_strategy = tk.StringVar()
         self.cb_strategy = ttk.Combobox(w, textvariable=self.var_strategy,
                                         state="readonly",
@@ -326,7 +333,7 @@ class ParamsPanel(ttk.Frame):
         self.cb_strategy.bind("<<ComboboxSelected>>",
                               lambda _e: self._update_strategy_rows())
         # 行距（偏置/平行清槽时显示）
-        w = row(5, "行距")
+        w = row(6, "行距")
         self._row_step = w
         self.var_step_mode = tk.StringVar(value="90%")
         cb3 = ttk.Combobox(w, textvariable=self.var_step_mode, state="readonly",
@@ -339,19 +346,19 @@ class ParamsPanel(ttk.Frame):
         ttk.Label(w, text="mm").pack(side=tk.LEFT)
         self._lbl_step_mm = w.winfo_children()[-1]
         # 平行方向（平行清槽时显示）
-        w = row(6, "平行方向")
+        w = row(7, "平行方向")
         self._row_axis = w
         self.var_axis = tk.StringVar(value="X")
         ttk.Combobox(w, textvariable=self.var_axis, state="readonly",
                      values=["X", "Y"], width=4).pack(side=tk.LEFT)
         # 起刀方向（偏置清槽时显示：外→内 / 内→外）
-        w = row(7, "起刀方向")
+        w = row(8, "起刀方向")
         self._row_pdir = w
         self.var_pdir = tk.StringVar(value="从外到内")
         ttk.Combobox(w, textvariable=self.var_pdir, state="readonly",
                      values=["从外到内", "从内到外"], width=8).pack(side=tk.LEFT)
         # 刀位（沿矢量：矢量左/右/居中；轮廓：自动/轮廓内侧/轮廓外侧）
-        w = row(8, "刀位")
+        w = row(9, "刀位")
         self._row_side = w
         self.var_side = tk.StringVar(value="居中")
         self.cb_side = ttk.Combobox(w, textvariable=self.var_side,
@@ -360,22 +367,22 @@ class ParamsPanel(ttk.Frame):
                                     width=8)
         self.cb_side.pack(side=tk.LEFT)
         # 启用
-        w = row(9, "启用")
+        w = row(10, "启用")
         self.var_enabled = tk.BooleanVar(value=True)
         ttk.Checkbutton(w, text="生成刀路", variable=self.var_enabled).pack(side=tk.LEFT)
         # 信息
         self.info = tk.StringVar(value="未选中")
         ttk.Label(self, textvariable=self.info, foreground="#447",
                   wraplength=220, justify=tk.LEFT).grid(
-            row=10, column=0, columnspan=2, sticky=tk.W, pady=(10, 2))
+            row=11, column=0, columnspan=2, sticky=tk.W, pady=(10, 2))
         # 警告
         self.warn = tk.StringVar()
         ttk.Label(self, textvariable=self.warn, foreground="#b33",
                   wraplength=220, justify=tk.LEFT).grid(
-            row=11, column=0, columnspan=2, sticky=tk.W)
+            row=12, column=0, columnspan=2, sticky=tk.W)
         # 按钮
         bar = ttk.Frame(self)
-        bar.grid(row=12, column=0, columnspan=2, sticky=tk.EW, pady=(10, 0))
+        bar.grid(row=13, column=0, columnspan=2, sticky=tk.EW, pady=(10, 0))
         self.btn_apply = ttk.Button(bar, text="应用到选中", command=self._apply)
         self.btn_apply_group = ttk.Button(bar, text="应用到全组",
                                           command=self._apply_group)
@@ -440,6 +447,7 @@ class ParamsPanel(ttk.Frame):
         self.cb_strategy.configure(values=[
             s[0] for s in STRATEGIES if open_chain or s[1] != VECTOR_CUT])
         self.var_tool.set(p.tool_id)
+        self.var_climb.set(p.climb)   # 铣削方向回填
         self.ent_depth.delete(0, tk.END)
         self.ent_depth.insert(0, f"{p.depth:g}" if p.depth else "")
         if p.n_passes:
@@ -541,6 +549,7 @@ class ParamsPanel(ttk.Frame):
         return FeatureParams(tool_id=self.var_tool.get(), depth=depth,
                              n_passes=n_passes, stepdown=stepdown,
                              strategy=strategy, enabled=self.var_enabled.get(),
+                             climb=self.var_climb.get(),
                              stepover_factor=step_factor, stepover_mm=step_mm,
                              parallel_axis=self.var_axis.get(),
                              pocket_direction=("inside_out"
@@ -552,12 +561,13 @@ class ParamsPanel(ttk.Frame):
     def _write_params(self, targets: list[Feature], p: FeatureParams):
         """统一参数应用入口：把表单参数写到目标特征列表。
 
-        9 个规则级工艺字段经 RuleParams.onto 一次写入（全项目唯一逐字段
-        赋值点，杜绝 018 式漏抄）；enabled/vector_side/contour_side 是
-        UI-only 字段（不进规则集），在此单独写。
+        11 个规则级工艺字段经 RuleParams.onto 一次写入（全项目唯一逐字段
+        赋值点，杜绝 018 式漏抄）；enabled/vector_side 是 UI-only 字段
+        （不进规则集），在此单独写。
         """
         rp = RuleParams(tool=p.tool_id, depth=p.depth, n_passes=p.n_passes,
                         stepdown=p.stepdown, strategy=p.strategy,
+                        climb=p.climb, contour_side=p.contour_side,
                         stepover_factor=p.stepover_factor,
                         stepover_mm=p.stepover_mm,
                         parallel_axis=p.parallel_axis,
@@ -566,7 +576,6 @@ class ParamsPanel(ttk.Frame):
             rp.onto(f.params)
             f.params.enabled = p.enabled            # UI-only
             f.params.vector_side = p.vector_side    # UI-only
-            f.params.contour_side = p.contour_side  # UI-only
 
     def _apply(self):
         """应用到选中：把表单参数写到当前选中特征（多选=批量）。"""
