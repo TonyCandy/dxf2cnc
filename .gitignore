@@ -16,6 +16,7 @@ __pycache__/
 # PyInstaller 打包产物（发布走 GitHub Release 资产，不进 git）
 build/
 dist/
+copyprogram/
 
 # 系统
 Thumbs.db
