@@ -10,10 +10,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from model import (Contour, Feature, FeatureParams, JobConfig, RuleParams,
-                   filter_keys,
+                   filter_keys, migrate_strategy,
                    THROUGH_HOLE, COUNTERBORE, DRILL, CIRCULAR_POCKET,
                    RECT_POCKET, POCKET, ON_VECTOR, OUTLINE, UNKNOWN,
-                   SPIRAL, OFFSET_POCKET, CONTOUR)
+                   SPIRAL, OFFSET_POCKET, CONTOUR, VECTOR_CUT)
 import geom
 from io_dxf import (DxfData, ROLE_DRILL, ROLE_TOOL, ROLE_SECTION,
                     ROLE_ZERO, ROLE_GEOM, ROLE_ISLAND,
@@ -54,16 +54,65 @@ def split_params(d: dict) -> tuple[dict, dict]:
 
 @dataclass
 class HoleRule:
-    """孔规则 = 匹配条件（直径 + 孔类型）+ 加工参数（RuleParams）。"""
+    """孔规则 = 匹配条件（直径 + 孔类型）+ 加工参数（RuleParams）+ 启用开关。"""
     diameter: float
     kind: str = THROUGH_HOLE
+    enabled: bool = True
     params: RuleParams = field(default_factory=hole_params_defaults)
 
 
 @dataclass
 class LayerDefault:
-    """图层默认规则 = 加工参数（图层名作为 dict 键，不占字段）。"""
+    """图层/预设规则 = 加工参数 + 启用开关（图层名/规则名作为 dict 键，不占字段）。"""
+    enabled: bool = True
     params: RuleParams = field(default_factory=layer_params_defaults)
+
+
+def _preset_seed_defaults() -> dict[str, LayerDefault]:
+    """分支预设种子（023-2，按分支匹配）：rules.json 无 preset_rules 时播种，
+    不自动写回文件。键 = R 分支名（与 recognize 各兜底分支一一对应），
+    参数 = 该分支当前硬编码默认（depth=0 + 警告），在规则集窗口可编辑——
+    编辑后该分支所有特征用此参数，与图层名无关（图层差异化走图层规则）。"""
+    return {
+        "圆槽":    LayerDefault(params=RuleParams(depth=0.0, strategy=SPIRAL)),          # R4 圆兜底
+        "矩形沉槽": LayerDefault(params=RuleParams(depth=0.0, strategy=OFFSET_POCKET)),  # R5 兜底
+        "凹槽":    LayerDefault(params=RuleParams(depth=0.0, strategy=OFFSET_POCKET)),   # R6 兜底
+        "开放链":  LayerDefault(params=RuleParams(depth=0.0, strategy=VECTOR_CUT)),      # R7（023-3：沿中心线并入沿矢量加工，刀位居中）
+        "外框":    LayerDefault(params=RuleParams(depth=0.0, strategy=CONTOUR)),          # R8
+        "剖面孔":  LayerDefault(params=RuleParams(depth=0.0, strategy=SPIRAL)),           # 剖面角色圆
+        "非标孔":  LayerDefault(params=RuleParams(depth=0.0, strategy=SPIRAL)),           # 钻孔角色圆
+    }
+
+
+def _containment_match(rules: dict, layer: str):
+    """包含匹配（单一来源）：跳过停用规则，规则名含于图层名先到先得。"""
+    for name, r in rules.items():
+        if not getattr(r, "enabled", True):
+            continue
+        if name and name in layer:
+            return r
+    return None
+
+
+def match_layer_rule(layer_defaults: dict, layer: str):
+    """图层规则匹配：精确名优先，其次按规则列表顺序做「规则名含于图层名」的
+    包含匹配，先到先得——列表顺序即优先级（规则集里可置顶/上移/下移）。
+    停用规则跳过（精确命中停用也跳，落下一优先级）。
+    （023 新建：此前 R5/R6 是 dict.get 纯精确匹配。）"""
+    if layer in layer_defaults:
+        ld = layer_defaults[layer]
+        if getattr(ld, "enabled", True):
+            return ld
+    return _containment_match(layer_defaults, layer)
+
+
+def match_preset_rule(preset_rules: dict, branch: str):
+    """分支预设匹配（023-2）：按 R 分支名精确取该分支的参数配置，
+    停用/未配置 → None（调用方走原硬编码兜底）。与图层名无关。"""
+    pr = preset_rules.get(branch)
+    if pr is not None and getattr(pr, "enabled", True):
+        return pr
+    return None
 
 
 # rules.json 加载告警暂存（normalize/解析失败的问题清单）。
@@ -83,7 +132,24 @@ def _normalize_rules_data(data) -> tuple[dict, list[str]]:
     if not isinstance(data, dict):
         if data is not None:
             problems.append("rules.json 顶层应为对象，已按空配置处理")
-        return {"standard_holes": [], "layer_defaults": {}}, problems
+        return {"standard_holes": [], "layer_defaults": {},
+                "preset_rules": []}, problems
+
+    def _fix_enabled(v: dict, where: str) -> None:
+        """enabled 缺失/非 bool → True（023 §3.2：停用必须是显式 false）。"""
+        if "enabled" in v and not isinstance(v["enabled"], bool):
+            problems.append(f"{where}.enabled 应为布尔，已按启用处理")
+            v["enabled"] = True
+
+    def _migrate_strategy(pd: dict, where: str) -> None:
+        """旧文件策略迁移（023-3）：on_vector → vector_cut（沿中心线并入沿矢量）。"""
+        s = pd.get("strategy")
+        if isinstance(s, str):
+            ms = migrate_strategy(s)
+            if ms != s:
+                problems.append(f"{where}.strategy '{s}' 已迁移为 '{ms}'")
+                pd["strategy"] = ms
+
     holes = data.get("standard_holes")
     if not isinstance(holes, list):
         if "standard_holes" in data:
@@ -98,6 +164,10 @@ def _normalize_rules_data(data) -> tuple[dict, list[str]]:
                     or not isinstance(h.get("diameter"), (int, float)):
                 problems.append(f"standard_holes[{i}].diameter 应为数字，已剔除")
             else:
+                _fix_enabled(h, f"standard_holes[{i}]")
+                hpd = h.get("params")
+                _migrate_strategy(hpd if isinstance(hpd, dict) else h,
+                                  f"standard_holes[{i}]")
                 keep.append(h)
         data["standard_holes"] = keep
     lds = data.get("layer_defaults")
@@ -116,6 +186,8 @@ def _normalize_rules_data(data) -> tuple[dict, list[str]]:
                 continue
             pd = v.get("params")
             pd = pd if isinstance(pd, dict) else v
+            _fix_enabled(v, f"layer_defaults['{k}']")
+            _migrate_strategy(pd, f"layer_defaults['{k}']")
             for f in num_fields:
                 val = pd.get(f)
                 if isinstance(val, bool) or (
@@ -124,6 +196,24 @@ def _normalize_rules_data(data) -> tuple[dict, list[str]]:
                     problems.append(
                         f"layer_defaults['{k}'].{f} 应为数字，已取默认 {dv:g}")
                     pd[f] = dv
+    presets = data.get("preset_rules")
+    if not isinstance(presets, list):
+        if "preset_rules" in data:
+            problems.append("preset_rules 应为数组，已置空")
+        data["preset_rules"] = []
+    else:
+        keep = []
+        for i, p in enumerate(presets):
+            if not isinstance(p, dict) or not isinstance(p.get("name"), str) \
+                    or not p.get("name"):
+                problems.append(f"preset_rules[{i}] 应为带非空 name 的对象，已剔除")
+                continue
+            _fix_enabled(p, f"preset_rules[{i}]")
+            ppd = p.get("params")
+            _migrate_strategy(ppd if isinstance(ppd, dict) else p,
+                              f"preset_rules[{i}]")
+            keep.append(p)
+        data["preset_rules"] = keep
     return data, problems
 
 
@@ -131,14 +221,18 @@ def _normalize_rules_data(data) -> tuple[dict, list[str]]:
 class Rules:
     standard_holes: list[HoleRule] = field(default_factory=lambda: [
         HoleRule(11.0, THROUGH_HOLE),
-        HoleRule(23.0, COUNTERBORE, RuleParams(depth=4.0, n_passes=1)),
-        HoleRule(5.5, DRILL, RuleParams(tool="T2", depth=15.0,
-                                        n_passes=3, stepdown=5.0)),
+        HoleRule(23.0, COUNTERBORE,
+                 params=RuleParams(depth=4.0, n_passes=1)),
+        HoleRule(5.5, DRILL,
+                 params=RuleParams(tool="T2", depth=15.0,
+                                   n_passes=3, stepdown=5.0)),
     ])
     layer_defaults: dict[str, LayerDefault] = field(default_factory=lambda: {
-        "T01": LayerDefault(RuleParams(depth=3.0, n_passes=1)),
-        "T02": LayerDefault(RuleParams(depth=10.0, n_passes=2)),
+        "T01": LayerDefault(params=RuleParams(depth=3.0, n_passes=1)),
+        "T02": LayerDefault(params=RuleParams(depth=10.0, n_passes=2)),
     })
+    preset_rules: dict[str, LayerDefault] = field(
+        default_factory=_preset_seed_defaults)
 
     @staticmethod
     def load(path: str | Path) -> "Rules":
@@ -156,10 +250,21 @@ class Rules:
                                       params=_rule_params_from_json(pd)))
             layers = {}
             for k, v in data["layer_defaults"].items():
-                _, pd = split_params(v)
-                layers[k] = LayerDefault(params=_rule_params_from_json(pd))
+                cond, pd = split_params(v)   # cond=去掉 params 的副本（含 enabled）
+                layers[k] = LayerDefault(**filter_keys(LayerDefault, cond),
+                                         params=_rule_params_from_json(pd))
+            presets = {}
+            for item in data["preset_rules"]:
+                cond, pd = split_params(item)
+                cond.pop("name", None)   # name 作 dict 键，不进 LayerDefault
+                presets[item["name"]] = LayerDefault(
+                    **filter_keys(LayerDefault, cond),
+                    params=_rule_params_from_json(pd))
+            # preset_rules 缺失/空 → 播种（不写回文件，[写入文件] 后落盘）
+            if not presets:
+                presets = _preset_seed_defaults()
             return Rules(standard_holes=holes or Rules().standard_holes,
-                         layer_defaults=layers)
+                         layer_defaults=layers, preset_rules=presets)
         except Exception as e:  # noqa: BLE001 —— 坏文件不阻塞启动
             RULES_ISSUES.append(f"rules.json 加载失败: {e}")
             return Rules()
@@ -168,6 +273,8 @@ class Rules:
         best = None
         best_dd = snap
         for h in self.standard_holes:
+            if not h.enabled:            # 停用孔规则跳过 → 该直径圆落下一优先级
+                continue
             dd = abs(h.diameter - d)
             if dd <= best_dd:
                 best, best_dd = h, dd
@@ -257,16 +364,24 @@ def recognize(data: DxfData, cfg: JobConfig | None = None,
             # 避让岛：不生成独立加工特征（口袋清料时作为岛避让）
             continue
         if not c.closed:
-            # R7 开放链
-            f = new_feature(ON_VECTOR, c, FeatureParams(strategy="on_vector"),
-                            f"开放链 {len(c.pts)}点", "开放链")
+            # R7 开放链：图层规则 → 分支预设（开放链）→ 默认（023）
+            ld = match_layer_rule(rules.layer_defaults, c.layer)
+            pr = match_preset_rule(rules.preset_rules, "开放链")
+            src = ld or pr
+            p = src.params.onto(FeatureParams()) if src is not None \
+                else FeatureParams(strategy=VECTOR_CUT)   # 023-3：居中=原沿中心线
+            f = new_feature(ON_VECTOR, c, p, f"开放链 {len(c.pts)}点", "开放链")
             f.warnings.append("开放轮廓：需手动确认沿矢量加工")
             continue
 
         if c.is_stock_outline:
-            # R8 外框
-            f = new_feature(OUTLINE, c, FeatureParams(strategy=CONTOUR),
-                            "外框（默认跳过）", "外框")
+            # R8 外框：保持默认停用行为，仅参数来源变化（023）
+            ld = match_layer_rule(rules.layer_defaults, c.layer)
+            pr = match_preset_rule(rules.preset_rules, "外框")
+            src = ld or pr
+            p = src.params.onto(FeatureParams()) if src is not None \
+                else FeatureParams(strategy=CONTOUR)
+            f = new_feature(OUTLINE, c, p, "外框（默认跳过）", "外框")
             f.params.enabled = False
             continue
 
@@ -300,50 +415,83 @@ def recognize(data: DxfData, cfg: JobConfig | None = None,
                             f"φ{d:g} 钻孔 @ ({c.centroid[0]:.1f}, {c.centroid[1]:.1f})",
                             f"φ{d:g} 钻孔")
             else:
-                # 图层角色提示
+                # ② 图层规则 → ③ 分支预设（按 R 分支取，023-2）→ ④ 硬编码兜底
+                ld = match_layer_rule(rules.layer_defaults, c.layer)
+                if ld is not None:
+                    p = ld.params.onto(FeatureParams())
+                    f = new_feature(CIRCULAR_POCKET, c, p,
+                                    f"φ{d_raw:.1f} 孔·图层规则 @ ({c.centroid[0]:.1f}, {c.centroid[1]:.1f})",
+                                    f"φ{d_raw:.1f} 圆槽")
+                    if p.depth <= 0:
+                        f.warnings.append("深度为 0：请确认参数")
+                    continue
+                # ③/④：按角色分支取预设；未配置该分支预设 → 原硬编码兜底（原样保留）
                 if role == ROLE_SECTION:
-                    p = FeatureParams(strategy=SPIRAL)
+                    pr = match_preset_rule(rules.preset_rules, "剖面孔")
+                    p = pr.params.onto(FeatureParams()) if pr is not None \
+                        else FeatureParams(strategy=SPIRAL)
                     f = new_feature(DRILL, c, p, f"φ{d_raw:.1f} 剖面孔",
                                     "剖面钻孔")
-                    f.warnings.append("剖面线层圆：请确认刀号与深度")
+                    if pr is None:
+                        f.warnings.append("剖面线层圆：请确认刀号与深度")
+                    elif p.depth <= 0:
+                        f.warnings.append("深度为 0：请确认参数")
                 elif role == ROLE_DRILL:
-                    p = FeatureParams(strategy=SPIRAL)
+                    pr = match_preset_rule(rules.preset_rules, "非标孔")
+                    p = pr.params.onto(FeatureParams()) if pr is not None \
+                        else FeatureParams(strategy=SPIRAL)
                     f = new_feature(THROUGH_HOLE, c, p, f"φ{d_raw:.1f} 孔",
                                     f"φ{d_raw:.1f} 孔")
-                    f.warnings.append(f"φ{d_raw:.1f} 非标准孔径：请确认参数")
+                    if pr is None:
+                        f.warnings.append(f"φ{d_raw:.1f} 非标准孔径：请确认参数")
+                    elif p.depth <= 0:
+                        f.warnings.append("深度为 0：请确认参数")
                 else:
-                    # R4 圆形凹槽
-                    p = FeatureParams(strategy=SPIRAL)
+                    pr = match_preset_rule(rules.preset_rules, "圆槽")
+                    p = pr.params.onto(FeatureParams()) if pr is not None \
+                        else FeatureParams(strategy=SPIRAL)
                     f = new_feature(CIRCULAR_POCKET, c, p,
                                     f"φ{d_raw:.1f} 圆槽 @ ({c.centroid[0]:.1f}, {c.centroid[1]:.1f})",
                                     f"φ{d_raw:.1f} 圆槽")
-                    f.warnings.append("圆槽：深度需手填")
+                    if pr is None:
+                        f.warnings.append("圆槽：深度需手填")
+                    elif p.depth <= 0:
+                        f.warnings.append("深度为 0：请确认参数")
             continue
 
         # 矩形 / 一般闭环
         if c.is_rect and c.size:
             w, h = c.size
-            # 图层刀号默认（T01/T02）
-            # 图层默认：精确按图层名匹配 rules.json layer_defaults
-            ld = rules.layer_defaults.get(c.layer)
+            # 图层默认：精确→顺序包含匹配（023 升级），未命中落预设规则，再兜底
+            ld = match_layer_rule(rules.layer_defaults, c.layer)
             if ld is not None:
                 p = ld.params.onto(FeatureParams())
             else:
-                p = FeatureParams(strategy=OFFSET_POCKET)
+                pr = match_preset_rule(rules.preset_rules, "矩形沉槽")
+                if pr is not None:
+                    p = pr.params.onto(FeatureParams())
+                else:
+                    p = FeatureParams(strategy=OFFSET_POCKET)
             r_txt = f" R{c.corner_r:g}" if c.corner_r else ""
             f = new_feature(RECT_POCKET, c, p,
                             f"{w:g}×{h:g}{r_txt} @ ({c.centroid[0]:.1f}, {c.centroid[1]:.1f})",
                             f"{w:g}×{h:g} 沉槽")
-            if ld is None:
-                f.warnings.append("矩形沉槽：深度需手填")
+            if ld is None and p.depth <= 0:
+                # 规则全未命中 → 原"矩形沉槽：深度需手填"；规则命中但 depth=0 → 通用提示
+                f.warnings.append("矩形沉槽：深度需手填" if pr is None
+                                  else "深度为 0：请确认参数")
         else:
-            # R6 一般凹槽：非矩形闭环同样查图层默认规则（与矩形分支一致）
-            ld = rules.layer_defaults.get(c.layer)
-            if ld is not None:
-                p = ld.params.onto(FeatureParams())
+            # R6 一般凹槽：非矩形闭环同样查图层默认规则（023：精确→包含 + 分支预设）
+            ld = match_layer_rule(rules.layer_defaults, c.layer)
+            pr = match_preset_rule(rules.preset_rules, "凹槽")
+            src = ld or pr
+            if src is not None:
+                p = src.params.onto(FeatureParams())
                 f = new_feature(POCKET, c, p,
                                 f"{c.layer} 凹槽 {c.area:.0f}mm² @ ({c.centroid[0]:.1f}, {c.centroid[1]:.1f})",
                                 f"{c.layer} 凹槽")
+                if p.depth <= 0:
+                    f.warnings.append("深度为 0：请确认参数")
             else:
                 p = FeatureParams(strategy=OFFSET_POCKET)
                 f = new_feature(POCKET, c, p,

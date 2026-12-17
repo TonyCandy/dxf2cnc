@@ -30,6 +30,7 @@ from model import (JobConfig, Tool, ToolLibrary, Feature, Move, RuleParams,
 from io_dxf import ROLE_IGNORE
 from recognize import (Rules, HoleRule, LayerDefault, split_params,
                        hole_params_defaults, layer_params_defaults,
+                       _preset_seed_defaults, _normalize_rules_data,
                        RULES_ISSUES)
 
 APP_TITLE = "DXF→CNC 刀路生成器（平面多层板 2.5D）"
@@ -149,7 +150,9 @@ class App(tk.Tk):
         self.views = LeftViews(main)
         self.views.pack(side=tk.LEFT, fill=tk.Y, padx=(4, 2), pady=2)
         for tree in (self.views.tree_group, self.views.tree_list):
-            tree.bind("<ButtonRelease-1>", self._on_list_select)
+            # add="+"：LeftViews 里已挂 _on_drag_release（ButtonRelease-1），
+            # 不加会整体覆盖拖动释放回调（024 复盘：拖动完全无反应根因）
+            tree.bind("<ButtonRelease-1>", self._on_list_select, add="+")
             tree.bind("<<TreeviewSelect>>", self._on_list_select)  # 双保险
             tree.bind("<KeyRelease>", self._on_list_select)        # 键盘上下键
 
@@ -172,6 +175,7 @@ class App(tk.Tk):
         self.params.pack(side=tk.LEFT, fill=tk.Y, padx=(2, 4), pady=2)
         self.params.on_change = self._refresh_views
         self.views.on_reorder = self.reorder_feature
+        self.views.on_reorder_block = self.reorder_block
         self.views.on_regroup = self._regroup_feature
         self.views.on_reverse = self._reverse_vector
         self.views.on_board = self._set_active
@@ -430,6 +434,30 @@ class App(tk.Tk):
         self._refresh_views()
         self.status.set(f"手动排序：{f.kind_cn()} → 第 {f.order} 号")
 
+    def reorder_block(self, fids: list[str], target_fid: str, before: bool):
+        """多选整块移动（023）：fids=选中特征 id（保持块内相对顺序），
+        移到 target_fid 前/后；其余特征顺延，序号压缩 1..N，切到"手动锁定"。"""
+        if self.current is None:
+            return
+        lst = list(self.current.ordered)
+        sel = set(fids)
+        block = [f for f in lst if f.id in sel]       # 块内保持现有顺序
+        rest = [f for f in lst if f.id not in sel]
+        if not block:
+            return
+        ti = next((i for i, f in enumerate(rest) if f.id == target_fid), None)
+        if ti is None:
+            return
+        at = ti if before else ti + 1
+        new = rest[:at] + block + rest[at:]
+        for i, ff in enumerate(new):
+            ff.order = i + 1
+        self.current.ordered = new
+        self._sort_var.set("手动锁定")
+        self._refresh_views()
+        self.status.set(f"块移动：{len(block)} 个特征 → 第 {at + 1} 号"
+                        f"（{target_fid} {'前' if before else '后'}）")
+
     def _regroup_feature(self, fid: str, new_group: str):
         """把特征转移到其他分组（识别分组不对时手动归类）。
         跨板：分组树子项可能属于任何板，全板按 id 查找后改 group_key。
@@ -493,7 +521,8 @@ class App(tk.Tk):
         restore_globals=True 时恢复全局配置/刀具库/排序模式（单文件打开用）；
         多文件混选时传 False，避免反复覆盖当前会话配置。
         """
-        from model import Contour, Feature, FeatureParams, FILTER_ISSUES
+        from model import (Contour, Feature, FeatureParams, FILTER_ISSUES,
+                           migrate_strategy)
         from recognize import RecognitionResult
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         n_warn = len(FILTER_ISSUES)   # 记录基线，尾部取增量弹窗
@@ -506,6 +535,10 @@ class App(tk.Tk):
         features = []
         for d in data["features"]:
             pd = d.pop("params")
+            s = pd.get("strategy")
+            if s:
+                # 旧快照策略迁移（023-3）：on_vector → vector_cut（行为零变化）
+                pd["strategy"] = migrate_strategy(s)
             # 旧快照可能残留已删除字段（如 feed_override）→ 过滤防崩溃
             features.append(Feature(**filter_keys(Feature, d),
                                     params=FeatureParams(
@@ -919,57 +952,71 @@ class ToolDialog(tk.Toplevel):
 # ----------------------------------------------------------------------------
 
 _RULE_KINDS = [("通孔", THROUGH_HOLE), ("沉孔", COUNTERBORE), ("钻孔", DRILL)]
-_RULE_STRATS = [s for s in STRATEGIES if s[1] != VECTOR_CUT]
+# 规则策略全量（023-3：沿中心线并入沿矢量加工，开放链预设可选 vector_cut）
+_RULE_STRATS = list(STRATEGIES)
+_RULE_ENABLED = [("启用", "启用"), ("停用", "停用")]
+_SIDE_CN = {"auto": "自动", "inside": "轮廓内侧", "outside": "轮廓外侧"}
+# 分支预设键（023-2）：与 recognize 各兜底分支一一对应，按分支自动生效
+_PRESET_BRANCHES = ["圆槽", "矩形沉槽", "凹槽", "开放链", "外框",
+                    "剖面孔", "非标孔"]
+
+
+def _common_rule_fields(tool_ids: list[str]) -> list:
+    """孔/图层/预设三模式共用的加工参数字段（单一来源，防三处抄写漂移）。"""
+    return [("tool", "刀号", "combo_edit", tool_ids),
+            ("depth", "深度 mm", "entry"),
+            ("n_passes", "分刀次数（空=按步距）", "entry"),
+            ("stepdown", "步距 mm（0=按次数）", "entry"),
+            ("climb", "铣削方向", "combo",
+             [("顺铣", "顺铣"), ("逆铣", "逆铣")]),
+            ("strategy", "策略", "combo", _RULE_STRATS),
+            ("contour_side", "刀位", "combo",
+             [("自动", "auto"), ("轮廓内侧", "inside"),
+              ("轮廓外侧", "outside")]),
+            ("stepover_factor", "行距系数(×刀径)", "entry"),
+            ("stepover_mm", "行距 mm（空=用系数）", "entry"),
+            ("parallel_axis", "平行方向", "combo", [("X", "X"), ("Y", "Y")]),
+            ("pocket_direction", "起刀方向", "combo",
+             [("从外到内", "outside_in"), ("从内到外", "inside_out")])]
 
 
 class RuleTab(ttk.Frame):
-    """规则 Tab：左列表 + 右表单 + 底部 CRUD（mode: holes / layers）。"""
+    """规则 Tab：左列表 + 右表单 + 底部 CRUD（mode: holes / layers / preset）。
+
+    preset=分支预设（023-2）：键为 R 分支名、按特征类型自动生效，名称固定
+    不可自由命名、无顺序概念；layers 图层规则带"置顶/上移/下移"+拖动排序
+    （顺序=包含匹配优先级）。"""
 
     def __init__(self, master, mode: str, tool_ids: list[str], write_cmd):
         super().__init__(master, padding=4)
         self.mode = mode
         self.data: list[dict] = []
         if mode == "holes":
-            self.fields = [("diameter", "直径 mm", "entry"),
-                           ("kind", "类型", "combo", _RULE_KINDS),
-                           ("tool", "刀号", "combo_edit", tool_ids),
-                           ("depth", "深度 mm", "entry"),
-                           ("n_passes", "分刀次数（空=按步距）", "entry"),
-                           ("stepdown", "步距 mm（0=按次数）", "entry"),
-                           ("climb", "铣削方向", "combo",
-                            [("顺铣", "顺铣"), ("逆铣", "逆铣")]),
-                           ("strategy", "策略", "combo", _RULE_STRATS),
-                           ("contour_side", "刀位", "combo",
-                            [("自动", "auto"), ("轮廓内侧", "inside"),
-                             ("轮廓外侧", "outside")]),
-                           ("stepover_factor", "行距系数(×刀径)", "entry"),
-                           ("stepover_mm", "行距 mm（空=用系数）", "entry"),
-                           ("parallel_axis", "平行方向", "combo", [("X", "X"), ("Y", "Y")]),
-                           ("pocket_direction", "起刀方向", "combo",
-                            [("从外到内", "outside_in"), ("从内到外", "inside_out")])]
-            cols, heads, widths = (("c1", "c2", "c3", "c4", "c5", "c6"),
-                                   ("直径", "类型", "刀", "深度", "分刀", "策略"),
-                                   (45, 100, 40, 40, 40, 70))
-        else:
-            self.fields = [("name", "图层名（如 T01）", "entry"),
-                           ("tool", "刀号", "combo_edit", tool_ids),
-                           ("depth", "深度 mm", "entry"),
-                           ("n_passes", "分刀次数（空=按步距）", "entry"),
-                           ("stepdown", "步距 mm（0=按次数）", "entry"),
-                           ("climb", "铣削方向", "combo",
-                            [("顺铣", "顺铣"), ("逆铣", "逆铣")]),
-                           ("strategy", "策略", "combo", _RULE_STRATS),
-                           ("contour_side", "刀位", "combo",
-                            [("自动", "auto"), ("轮廓内侧", "inside"),
-                             ("轮廓外侧", "outside")]),
-                           ("stepover_factor", "行距系数(×刀径)", "entry"),
-                           ("stepover_mm", "行距 mm（空=用系数）", "entry"),
-                           ("parallel_axis", "平行方向", "combo", [("X", "X"), ("Y", "Y")]),
-                           ("pocket_direction", "起刀方向", "combo",
-                            [("从外到内", "outside_in"), ("从内到外", "inside_out")])]
-            cols, heads, widths = (("c1", "c2", "c3", "c4", "c5"),
-                                   ("图层", "刀", "深度", "分刀", "策略"),
-                                   (45, 40, 50, 40, 70))
+            self.fields = ([("enabled", "启用", "combo", _RULE_ENABLED),
+                            ("diameter", "直径 mm", "entry"),
+                            ("kind", "类型", "combo", _RULE_KINDS)]
+                           + _common_rule_fields(tool_ids))
+            cols, heads, widths = (("c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7"),
+                                   ("启", "直径", "类型", "刀", "深度", "分刀",
+                                    "策略", "刀位"),
+                                   (25, 40, 100, 30, 35, 35, 60, 40))
+        elif mode == "preset":
+            self.fields = ([("enabled", "启用", "combo", _RULE_ENABLED),
+                            ("name", "分支（按特征类型自动匹配）", "combo",
+                             [(n, n) for n in _PRESET_BRANCHES])]
+                           + _common_rule_fields(tool_ids))
+            cols, heads, widths = (("c0", "c1", "c2", "c3", "c4", "c5", "c6"),
+                                   ("启", "分支", "刀", "深度", "分刀", "策略",
+                                    "刀位"),
+                                   (25, 80, 30, 35, 35, 60, 40))
+        else:   # layers
+            self.fields = ([("enabled", "启用", "combo", _RULE_ENABLED),
+                            ("name", "图层名（如 T01）", "entry")]
+                           + _common_rule_fields(tool_ids))
+            cols, heads, widths = (("c0", "c1", "c2", "c3", "c4", "c5", "c6"),
+                                   ("启", "图层", "刀", "深度", "分刀", "策略",
+                                    "刀位"),
+                                   (25, 80, 30, 35, 35, 60, 40))
         self.tree = ttk.Treeview(self, columns=cols, show="headings", height=14)
         for k, h, w in zip(cols, heads, widths):
             self.tree.heading(k, text=h)
@@ -977,6 +1024,13 @@ class RuleTab(ttk.Frame):
         self.tree.pack(side=tk.LEFT, fill=tk.Y, padx=(8, 4), pady=4)
         self.tree.bind("<<TreeviewSelected>>", self._on_select)
         self.tree.bind("<ButtonRelease-1>", self._on_click)
+        # 拖动排序（023 复盘）：仅图层规则——顺序=包含匹配优先级；
+        # preset 分支预设按分支自动生效，无顺序概念（023-2）
+        if mode == "layers":
+            self._rule_drag = None
+            self.tree.bind("<Button-1>", self._rule_drag_press, add="+")
+            self.tree.bind("<B1-Motion>", self._rule_drag_motion, add="+")
+            self.tree.bind("<ButtonRelease-1>", self._rule_drag_release, add="+")
         form = ttk.Frame(self)
         form.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(4, 8), pady=4)
         ttk.Label(form, text="← 点击左侧某行，此处显示全部参数（可编辑）",
@@ -1021,18 +1075,25 @@ class RuleTab(ttk.Frame):
         self.tree.delete(*self.tree.get_children(""))
         kc = dict(_RULE_KINDS)
         sc = {c: n for n, c in _RULE_STRATS}
+        en = lambda d: "☑" if d.get("enabled", True) else "☐"   # 勾选式启用
+        # 刀位仅轮廓策略有意义（toolpath 只在 CONTOUR 分支读 contour_side），
+        # 其他策略留空显示——与表单端 _update_strategy_rows 的按策略显隐对齐
+        side = lambda d: (_SIDE_CN.get(d.get("contour_side"), "")
+                          if d.get("strategy") == CONTOUR else "")
         for i, d in enumerate(self.data):
             if self.mode == "holes":
-                vals = (f"φ{d.get('diameter', 0):g}",
+                vals = (en(d), f"φ{d.get('diameter', 0):g}",
                         kc.get(d.get("kind"), d.get("kind")), d.get("tool", ""),
                         f"{d.get('depth', 0):g}",
                         "" if d.get("n_passes") is None else d["n_passes"],
-                        sc.get(d.get("strategy"), d.get("strategy")))
+                        sc.get(d.get("strategy"), d.get("strategy")),
+                        side(d))
             else:
-                vals = (d.get("name", ""), d.get("tool", ""),
+                vals = (en(d), d.get("name", ""), d.get("tool", ""),
                         f"{d.get('depth', 0):g}",
                         "" if d.get("n_passes") is None else d["n_passes"],
-                        sc.get(d.get("strategy"), d.get("strategy")))
+                        sc.get(d.get("strategy"), d.get("strategy")),
+                        side(d))
             self.tree.insert("", "end", iid=f"r{i}", values=vals)
         if 0 <= keep < len(self.data):
             self.tree.selection_set(f"r{keep}")
@@ -1040,9 +1101,57 @@ class RuleTab(ttk.Frame):
 
     def _on_click(self, ev):
         row = self.tree.identify_row(ev.y)
-        if row:
-            self.tree.selection_set(row)
-            self._fill_form(int(row[1:]))
+        if not row:
+            return
+        if getattr(self, "_rule_drag", None) and self._rule_drag["active"]:
+            return                     # 拖动释放：由 _rule_drag_release 处理
+        if self.tree.identify_column(ev.x) == "#1":
+            # 启用复选：直接点"启"列切换勾选（023 复盘）
+            i = int(row[1:])
+            self.data[i]["enabled"] = not self.data[i].get("enabled", True)
+            self._refresh(keep=i)
+            return
+        self.tree.selection_set(row)
+        self._fill_form(int(row[1:]))
+
+    def _rule_drag_press(self, ev):
+        if self.mode != "layers":
+            return
+        row = self.tree.identify_row(ev.y)
+        self._rule_drag = {"row": row, "active": False} if row else None
+
+    def _rule_drag_motion(self, ev):
+        if not self._rule_drag:
+            return
+        row = self.tree.identify_row(ev.y)
+        if row and row != self._rule_drag["row"]:
+            self._rule_drag["active"] = True
+            self.tree.configure(cursor="hand2")
+
+    def _rule_drag_release(self, ev):
+        drag, tr = self._rule_drag, self.tree
+        try:
+            tr.configure(cursor="")
+        except Exception:
+            pass
+        if not drag or not drag["active"]:
+            self._rule_drag = None     # 非拖动：交给 _on_click（选择/勾选）
+            return
+        src = int(drag["row"][1:])
+        self._rule_drag = None
+        target = tr.identify_row(ev.y)
+        if not target or target == drag["row"]:
+            return
+        ti = int(target[1:])
+        box = tr.bbox(target)
+        after = bool(box) and ev.y > box[1] + box[3] / 2   # 下半 = 插到其后
+        d = self.data.pop(src)
+        ni = ti if src > ti else ti - 1
+        if after:
+            ni += 1
+        self.data.insert(ni, d)
+        self._refresh(keep=ni)
+        self._fill_form(ni)
 
     def _on_select(self, _e=None):
         sel = self.tree.selection()
@@ -1074,16 +1183,14 @@ class RuleTab(ttk.Frame):
                 self.vars["pocket_direction"].set(cn)
                 break
         self.vars["climb"].set("顺铣" if d.get("climb", True) else "逆铣")
-        for cn, code in [("自动", "auto"), ("轮廓内侧", "inside"),
-                         ("轮廓外侧", "outside")]:
-            if code == d.get("contour_side", "auto"):
-                self.vars["contour_side"].set(cn)
-                break
+        self.vars["contour_side"].set(
+            _SIDE_CN.get(d.get("contour_side", "auto"), "自动"))
+        self.vars["enabled"].set("启用" if d.get("enabled", True) else "停用")
         self._update_strategy_rows()   # 按选中行策略显隐清槽子参数
 
     def _clear(self):
         defaults = {"kind": "通孔", "strategy": "螺旋下刀",
-                    "tool": "T1", "stepdown": "0",
+                    "tool": "T1", "stepdown": "0", "enabled": "启用",
                     "climb": "顺铣", "contour_side": "自动",
                     "stepover_factor": "0.9", "stepover_mm": "",
                     "parallel_axis": "X", "pocket_direction": "从外到内"}
@@ -1127,6 +1234,7 @@ class RuleTab(ttk.Frame):
     def _collect(self) -> dict | None:
         d: dict = {}
         try:
+            d["enabled"] = self.vars["enabled"].get() != "停用"
             if self.mode == "holes":
                 d["diameter"] = float(self.vars["diameter"].get() or 0)
                 if d["diameter"] <= 0:
@@ -1137,7 +1245,7 @@ class RuleTab(ttk.Frame):
             else:
                 d["name"] = self.vars["name"].get().strip()
                 if not d["name"]:
-                    raise ValueError("图层名不能为空")
+                    raise ValueError("图层名/规则名不能为空")
                 d["stepdown"] = float(self.vars["stepdown"].get() or 0)
             d["tool"] = self.vars["tool"].get().strip() or "T1"
             d["depth"] = float(self.vars["depth"].get() or 0)
@@ -1150,8 +1258,7 @@ class RuleTab(ttk.Frame):
             d["strategy"] = dict(_RULE_STRATS).get(
                 self.vars["strategy"].get(), SPIRAL)
             d["climb"] = self.vars["climb"].get() == "顺铣"
-            d["contour_side"] = dict([("自动", "auto"), ("轮廓内侧", "inside"),
-                                      ("轮廓外侧", "outside")]).get(
+            d["contour_side"] = {v: k for k, v in _SIDE_CN.items()}.get(
                 self.vars["contour_side"].get(), "auto")
             d["stepover_factor"] = float(self.vars["stepover_factor"].get() or 0.9)
             if not (0 < d["stepover_factor"] <= 2):
@@ -1212,7 +1319,7 @@ def _rule_flat(d: dict) -> dict:
 
 
 class RulesDialog(tk.Toplevel):
-    """规则集管理：可视化编辑 rules.json（孔规则 + 图层规则）。
+    """规则集管理：可视化编辑 rules.json（孔规则 + 图层规则 + 预设规则，023）。
 
     交互与刀具库管理一致；[保存修改/新增] 只改内存，
     [写入文件] 才整体写回 rules.json 并让当前会话即时生效。
@@ -1221,16 +1328,19 @@ class RulesDialog(tk.Toplevel):
     def __init__(self, master, path: Path, tool_ids: list[str], on_saved=None):
         super().__init__(master)
         self.title("规则集管理")
-        self.geometry("725x430")
+        self.geometry("790x430")
         self.path = Path(path)
         self.on_saved = on_saved
         data = self._load()
         nb = ttk.Notebook(self)
         nb.pack(fill=tk.BOTH, expand=True)
+        # 顺序：孔规则 | 图层规则 | 预设规则（023：展示顺序，不影响匹配优先级）
         self.tab_holes = RuleTab(nb, "holes", tool_ids, self._write)
         nb.add(self.tab_holes, text=" 孔规则 ")
         self.tab_layers = RuleTab(nb, "layers", tool_ids, self._write)
         nb.add(self.tab_layers, text=" 图层规则 ")
+        self.tab_preset = RuleTab(nb, "preset", tool_ids, self._write)
+        nb.add(self.tab_preset, text=" 预设规则 ")
         hd = {"diameter": 0.0, "kind": THROUGH_HOLE,
               **asdict(hole_params_defaults())}
         self.tab_holes.fill(
@@ -1239,27 +1349,45 @@ class RulesDialog(tk.Toplevel):
         self.tab_layers.fill([{"name": k, **ld, **_rule_flat(v)}
                               for k, v in
                               data.get("layer_defaults", {}).items()])
+        # 预设规则：rules.json 无 preset_rules → 用种子填充（不自动写回文件）
+        preset_seed = [{"name": n, "enabled": True, **asdict(ld.params)}
+                       for n, ld in _preset_seed_defaults().items()]
+        self.tab_preset.fill([{**{"name": "", "enabled": True, **ld},
+                               **_rule_flat(p)}
+                              for p in
+                              (data.get("preset_rules") or preset_seed)])
 
     def _load(self) -> dict:
         if not self.path.exists():
             return {}
         try:
-            return json.loads(self.path.read_text(encoding="utf-8"))
+            # 走 normalize：坏数据归一 + 旧策略迁移（023-3 on_vector → vector_cut），
+            # 表单回显不再出现下拉对不上的档位
+            data, _problems = _normalize_rules_data(
+                json.loads(self.path.read_text(encoding="utf-8")))
+            return data
         except Exception as e:  # noqa: BLE001
             messagebox.showerror("rules.json 读取失败", str(e), parent=self)
             return {}
 
     def _write(self):
         # key 白名单由 RuleParams 字段自动生成（禁止手写字符串元组）；
-        # 图层规则表单已补 stepdown 输入列，孔/图层共用同一白名单
+        # 图层规则表单已补 stepdown 输入列，孔/图层/预设共用同一白名单
         pf = RuleParams.json_fields()
         holes = [{"diameter": d.get("diameter", 0.0),
                   "kind": d.get("kind", THROUGH_HOLE),
+                  "enabled": d.get("enabled", True),
                   "params": {k: d.get(k) for k in pf}}
                  for d in self.tab_holes.data]
-        layers = {d["name"]: {"params": {k: d.get(k) for k in pf}}
-                  for d in self.tab_layers.data}
-        data = {"standard_holes": holes, "layer_defaults": layers}
+        layers = {d["name"]: {"enabled": d.get("enabled", True),
+                              "params": {k: d.get(k) for k in pf}}
+                  for d in self.tab_layers.data}       # dict 推导保序=优先级落盘
+        presets = [{"name": d.get("name", ""),
+                    "enabled": d.get("enabled", True),
+                    "params": {k: d.get(k) for k in pf}}
+                   for d in self.tab_preset.data]
+        data = {"standard_holes": holes, "layer_defaults": layers,
+                "preset_rules": presets}
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self.path.write_text(
@@ -1271,11 +1399,17 @@ class RulesDialog(tk.Toplevel):
             rules = Rules()
             rules.standard_holes = [
                 HoleRule(h["diameter"], h["kind"],
-                         RuleParams(**filter_keys(RuleParams, h["params"])))
+                         enabled=h.get("enabled", True),
+                         params=RuleParams(**filter_keys(RuleParams, h["params"])))
                 for h in holes]
             rules.layer_defaults = {
-                k: LayerDefault(RuleParams(**filter_keys(RuleParams, v["params"])))
+                k: LayerDefault(enabled=v.get("enabled", True),
+                                params=RuleParams(**filter_keys(RuleParams, v["params"])))
                 for k, v in layers.items()}
+            rules.preset_rules = {
+                p["name"]: LayerDefault(enabled=p.get("enabled", True),
+                                        params=RuleParams(**filter_keys(RuleParams, p["params"])))
+                for p in presets if p.get("name")}
             self.on_saved(rules)
         messagebox.showinfo("已保存", "已保存到 rules.json", parent=self)
 

@@ -83,8 +83,18 @@ DIRECT_PLUNGE = "direct"             # 直下刀（沉头刀在已开孔处）
 OFFSET_POCKET = "offset_pocket"      # 区域清除-偏置
 PARALLEL_POCKET = "parallel_pocket"  # 区域清除-平行（刀轨平行 X/Y，zigzag 往复）
 CONTOUR = "contour"                  # 轮廓（内/外）
-ON_VECTOR_S = "on_vector"            # 沿中心线
+ON_VECTOR_S = "on_vector"            # 沿中心线（023-3 起不再暴露，内部兜底保留）
 VECTOR_CUT = "vector_cut"            # 沿矢量加工（开放链专属：刀在矢量左/右/居中）
+
+_STRAT_MIGRATE = {ON_VECTOR_S: VECTOR_CUT}   # 023-3：沿中心线并入沿矢量加工
+
+
+def migrate_strategy(s: str) -> str:
+    """旧文件策略名迁移：on_vector（沿中心线）→ vector_cut（沿矢量加工，刀位居中）。
+
+    vector_cut + 居中 与 on_vector 刀路一致（toolpath 沿中心线分支仍作内部兜底），
+    行为零变化；仅表示层合并。用于 rules.json / .baoyuan 旧文件加载。"""
+    return _STRAT_MIGRATE.get(s, s)
 
 
 @dataclass

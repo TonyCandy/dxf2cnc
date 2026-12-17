@@ -23,7 +23,7 @@ class LeftViews(ttk.Notebook):
     """三标签：分组 / 列表（左板件栏+右特征表）/ 图层。"""
 
     def __init__(self, master):
-        super().__init__(master, width=320)
+        super().__init__(master, width=370)
         # 分组树
         self.tree_group = ttk.Treeview(self, show="tree")
         self.add(self.tree_group, text=" 分组 ")
@@ -34,12 +34,13 @@ class LeftViews(ttk.Notebook):
         self.tree_board.pack(side=tk.LEFT, fill=tk.Y)
         right = ttk.Frame(frm)
         right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        cols = ("kind", "center", "enabled", "tool", "depth", "order")
+        cols = ("kind", "layer", "center", "enabled", "tool", "depth", "order")
         self.tree_list = ttk.Treeview(right, columns=cols, show="headings")
-        headings = {"kind": "类型", "center": "中心", "enabled": "启用",
+        headings = {"kind": "类型", "layer": "图层", "center": "中心",
+                    "enabled": "启用",
                     "tool": "刀", "depth": "深", "order": "序"}
-        widths = {"kind": 60, "center": 70, "enabled": 20,
-                  "tool": 20, "depth": 36, "order": 26}
+        widths = {"kind": 60, "layer": 60, "center": 70, "enabled": 20,
+                  "tool": 20, "depth": 30, "order": 26}
         for k in cols:
             self.tree_list.heading(k, text=headings[k])
             self.tree_list.column(k, width=widths[k], anchor=tk.W)
@@ -66,9 +67,63 @@ class LeftViews(ttk.Notebook):
         self.tree_list.bind("<Button-3>", self._on_rclick_order)
         self.tree_group.bind("<Button-3>", self._on_rclick_group)
 
+        # 多选拖动排序（023）：Ctrl/Shift 跳选多行后按住其中一行拖到目标行，
+        # 松开 → 整块移动到目标行前/后（按释放点在目标行上半/下半决定）
+        # 注：ttk.Treeview 默认 selectmode 已是 extended，此处显式声明防误改
+        self.tree_list.configure(selectmode="extended")
+        self.on_reorder_block = None     # 回调 (fids列表, 目标fid, before: bool)
+        self._drag = None                # {"row": 按下行, "active": 是否已拖动}
+        self.tree_list.bind("<Button-1>", self._on_drag_press, add="+")
+        self.tree_list.bind("<B1-Motion>", self._on_drag_motion, add="+")
+        self.tree_list.bind("<ButtonRelease-1>", self._on_drag_release, add="+")
+
+    def _on_drag_press(self, ev):
+        row = self.tree_list.identify_row(ev.y)
+        if row:
+            # 捕获按下瞬间的选块：本绑定先于 Treeview 类绑定执行，此刻
+            # 多选尚未被塌缩（类绑定在 press 后会把选块清成按下的单行——
+            # 023 复盘实测坑，release 时再取 selection 就只剩一行了）
+            self._drag = {"row": row, "active": False,
+                          "sel": set(self.tree_list.selection())}
+        else:
+            self._drag = None
+
+    def _on_drag_motion(self, ev):
+        if not self._drag or not self._drag["row"]:
+            return
+        row = self.tree_list.identify_row(ev.y)
+        if row and row != self._drag["row"]:
+            self._drag["active"] = True
+            self.tree_list.configure(cursor="hand2")
+        elif not row:
+            self._drag["active"] = False
+            self.tree_list.configure(cursor="")
+
+    def _on_drag_release(self, ev):
+        drag, tr = self._drag, self.tree_list
+        try:
+            tr.configure(cursor="")
+        except Exception:
+            pass
+        if not drag or not drag["active"] or not self.on_reorder_block:
+            self._drag = None
+            return
+        press_row = drag["row"]
+        self._drag = None
+        target = tr.identify_row(ev.y)
+        if not target or target == press_row:
+            return                       # 拖回原行/空白 → 不动
+        # 块 = 按下瞬间捕获的选块（native press 已把多选塌缩，不能取当前 selection）
+        sel = drag["sel"] if press_row in drag["sel"] else {press_row}
+        box = tr.bbox(target)
+        before = bool(box) and ev.y < box[1] + box[3] / 2   # 上半=插前面
+        fids = [r for r in tr.get_children("") if r in sel]  # 块内保持现有顺序
+        self.on_reorder_block(fids, target, before)
+        self.tree_list.selection_set([r for r in fids if tr.exists(r)])  # 移动后保持选块
+
     def _on_dclick_order(self, ev):
         tr = self.tree_list
-        if tr.identify_column(ev.x) != "#6":   # 第 6 列 = 序
+        if tr.identify_column(ev.x) != "#7":   # 第 7 列 = 序（023：图层列插入后右移一位）
             return
         fid = tr.identify_row(ev.y)
         if not fid or not self.on_reorder:
@@ -197,18 +252,21 @@ class LeftViews(ttk.Notebook):
                                open=False, values=())
             for f in gfs:
                 label = self._row_label(f, by_id)
-                if board_of and len({board_of.get(x.id) for x in gfs}) > 1:
+                # 023：本次导入了多块板 → 所有组（含单板组）都加后缀；
+                # 单文件导入（len(board_of)==1）不加——没有歧义，后缀反而啰嗦
+                if board_of and len(board_of) > 1:
                     label = f"{label}-{board_of.get(f.id, '')}"
                 tg.insert(parent, "end", iid=f.id, text=label,
                           values=(f.id,), tags=(f.id,))
-        # 列表（右侧特征表；启用列 √/空）
+        # 列表（右侧特征表；图层列=参数来源线索（023），启用列 √/空）
         tl = self.tree_list
         tl.delete(*tl.get_children(""))
         for f in sorted(features, key=lambda x: x.order or 999):
             c = by_id.get(f.contour_id)
             ctr = f"({c.centroid[0]:.0f},{c.centroid[1]:.0f})" if c else ""
+            layer = c.layer if c else ""
             tl.insert("", "end", iid=f.id,
-                      values=(f.kind_cn(), ctr,
+                      values=(f.kind_cn(), layer, ctr,
                               "√" if f.params.enabled else "",
                               f.params.tool_id,
                               f"{f.params.depth:g}" if f.params.depth else "!",

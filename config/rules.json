@@ -1,129 +1,275 @@
 {
-  "$schema": "./rules.schema.json",
   "standard_holes": [
     {
       "diameter": 11.0,
       "kind": "THROUGH_HOLE",
-      "tool": "T1",
-      "depth": 20.0,
-      "n_passes": 2,
-      "stepdown": 0.0,
-      "strategy": "spiral",
-      "stepover_factor": 0.9,
-      "stepover_mm": null,
-      "parallel_axis": "X",
-      "pocket_direction": "outside_in"
+      "enabled": true,
+      "params": {
+        "tool": "T1",
+        "depth": 20.0,
+        "n_passes": 2,
+        "stepdown": 0.0,
+        "strategy": "spiral",
+        "climb": true,
+        "contour_side": "auto",
+        "stepover_factor": 0.9,
+        "stepover_mm": null,
+        "parallel_axis": "X",
+        "pocket_direction": "outside_in"
+      }
     },
     {
       "diameter": 23.0,
       "kind": "COUNTERBORE",
-      "tool": "T1",
-      "depth": 4.0,
-      "n_passes": 1,
-      "stepdown": 0.0,
-      "strategy": "spiral",
-      "stepover_factor": 0.9,
-      "stepover_mm": null,
-      "parallel_axis": "X",
-      "pocket_direction": "outside_in"
+      "enabled": true,
+      "params": {
+        "tool": "T1",
+        "depth": 4.0,
+        "n_passes": 1,
+        "stepdown": 0.0,
+        "strategy": "spiral",
+        "climb": true,
+        "contour_side": "auto",
+        "stepover_factor": 0.9,
+        "stepover_mm": null,
+        "parallel_axis": "X",
+        "pocket_direction": "outside_in"
+      }
     },
     {
       "diameter": 5.5,
       "kind": "DRILL",
-      "tool": "T2",
-      "depth": 15.0,
-      "n_passes": null,
-      "stepdown": 5.0,
-      "strategy": "spiral",
-      "stepover_factor": 0.9,
-      "stepover_mm": null,
-      "parallel_axis": "X",
-      "pocket_direction": "outside_in"
+      "enabled": true,
+      "params": {
+        "tool": "T2",
+        "depth": 15.0,
+        "n_passes": null,
+        "stepdown": 5.0,
+        "strategy": "spiral",
+        "climb": true,
+        "contour_side": "auto",
+        "stepover_factor": 0.9,
+        "stepover_mm": null,
+        "parallel_axis": "X",
+        "pocket_direction": "outside_in"
+      }
     },
     {
       "diameter": 10.0,
       "kind": "DRILL",
-      "tool": "T2",
-      "depth": 20.0,
-      "n_passes": null,
-      "stepdown": 10.0,
-      "strategy": "spiral",
-      "stepover_factor": 0.9,
-      "stepover_mm": null,
-      "parallel_axis": "X",
-      "pocket_direction": "outside_in"
+      "enabled": true,
+      "params": {
+        "tool": "T2",
+        "depth": 20.0,
+        "n_passes": null,
+        "stepdown": 10.0,
+        "strategy": "spiral",
+        "climb": true,
+        "contour_side": "auto",
+        "stepover_factor": 0.9,
+        "stepover_mm": null,
+        "parallel_axis": "X",
+        "pocket_direction": "outside_in"
+      }
     }
   ],
   "layer_defaults": {
     "T01": {
-      "depth": 3.0,
-      "n_passes": 1,
-      "strategy": "offset_pocket",
-      "tool": "T1",
-      "stepover_factor": 0.9,
-      "stepover_mm": null,
-      "parallel_axis": "X",
-      "pocket_direction": "outside_in"
+      "enabled": true,
+      "params": {
+        "tool": "T1",
+        "depth": 3.0,
+        "n_passes": 1,
+        "stepdown": 0.0,
+        "strategy": "offset_pocket",
+        "climb": true,
+        "contour_side": "auto",
+        "stepover_factor": 0.9,
+        "stepover_mm": null,
+        "parallel_axis": "X",
+        "pocket_direction": "outside_in"
+      }
     },
     "T02": {
-      "depth": 10.0,
-      "n_passes": 2,
-      "strategy": "offset_pocket",
-      "tool": "T1",
-      "stepover_factor": 0.9,
-      "stepover_mm": null,
-      "parallel_axis": "X",
-      "pocket_direction": "outside_in"
+      "enabled": true,
+      "params": {
+        "tool": "T1",
+        "depth": 10.0,
+        "n_passes": 2,
+        "stepdown": 0.0,
+        "strategy": "offset_pocket",
+        "climb": true,
+        "contour_side": "auto",
+        "stepover_factor": 0.9,
+        "stepover_mm": null,
+        "parallel_axis": "X",
+        "pocket_direction": "outside_in"
+      }
     },
     "平行X": {
-      "depth": 10.0,
-      "n_passes": 2,
-      "strategy": "parallel_pocket",
-      "tool": "T1",
-      "stepover_factor": 0.9,
-      "stepover_mm": null,
-      "parallel_axis": "X",
-      "pocket_direction": "outside_in"
+      "enabled": true,
+      "params": {
+        "tool": "T1",
+        "depth": 10.0,
+        "n_passes": 2,
+        "stepdown": 0.0,
+        "strategy": "parallel_pocket",
+        "climb": true,
+        "contour_side": "auto",
+        "stepover_factor": 0.9,
+        "stepover_mm": null,
+        "parallel_axis": "X",
+        "pocket_direction": "outside_in"
+      }
     },
     "平行Y": {
-      "depth": 10.0,
-      "n_passes": 2,
-      "strategy": "parallel_pocket",
-      "tool": "T1",
-      "stepover_factor": 0.9,
-      "stepover_mm": null,
-      "parallel_axis": "Y",
-      "pocket_direction": "outside_in"
+      "enabled": true,
+      "params": {
+        "tool": "T1",
+        "depth": 10.0,
+        "n_passes": 2,
+        "stepdown": 0.0,
+        "strategy": "parallel_pocket",
+        "climb": true,
+        "contour_side": "auto",
+        "stepover_factor": 0.9,
+        "stepover_mm": null,
+        "parallel_axis": "Y",
+        "pocket_direction": "outside_in"
+      }
     },
     "偏置清槽": {
-      "depth": 10.0,
-      "n_passes": 2,
-      "strategy": "offset_pocket",
-      "tool": "T1",
-      "stepover_factor": 0.9,
-      "stepover_mm": null,
-      "parallel_axis": "X",
-      "pocket_direction": "outside_in"
+      "enabled": true,
+      "params": {
+        "tool": "T1",
+        "depth": 10.0,
+        "n_passes": 2,
+        "stepdown": 0.0,
+        "strategy": "offset_pocket",
+        "climb": true,
+        "contour_side": "auto",
+        "stepover_factor": 0.9,
+        "stepover_mm": null,
+        "parallel_axis": "X",
+        "pocket_direction": "outside_in"
+      }
     },
     "区域清除": {
-      "depth": 10.0,
-      "n_passes": 1,
-      "strategy": "offset_pocket",
-      "tool": "T1",
-      "stepover_factor": 0.9,
-      "stepover_mm": null,
-      "parallel_axis": "X",
-      "pocket_direction": "outside_in"
+      "enabled": true,
+      "params": {
+        "tool": "T1",
+        "depth": 10.0,
+        "n_passes": 1,
+        "stepdown": 0.0,
+        "strategy": "offset_pocket",
+        "climb": true,
+        "contour_side": "auto",
+        "stepover_factor": 0.9,
+        "stepover_mm": null,
+        "parallel_axis": "X",
+        "pocket_direction": "outside_in"
+      }
+    },
+    "轮廓外 深22": {
+      "enabled": true,
+      "params": {
+        "tool": "T1",
+        "depth": 22.0,
+        "n_passes": null,
+        "stepdown": 10.0,
+        "strategy": "contour",
+        "climb": true,
+        "contour_side": "outside",
+        "stepover_factor": 0.9,
+        "stepover_mm": null,
+        "parallel_axis": "X",
+        "pocket_direction": "outside_in"
+      }
     },
     "轮廓外": {
-      "depth": 20.0,
-      "n_passes": 2,
-      "strategy": "contour",
-      "tool": "T1",
-      "stepover_factor": 0.9,
-      "stepover_mm": null,
-      "parallel_axis": "X",
-      "pocket_direction": "outside_in"
+      "enabled": true,
+      "params": {
+        "tool": "T1",
+        "depth": 20.0,
+        "n_passes": 2,
+        "stepdown": 0.0,
+        "strategy": "contour",
+        "climb": true,
+        "contour_side": "auto",
+        "stepover_factor": 0.9,
+        "stepover_mm": null,
+        "parallel_axis": "X",
+        "pocket_direction": "outside_in"
+      }
+    },
+    "平行Y 深度5": {
+      "enabled": true,
+      "params": {
+        "tool": "T1",
+        "depth": 5.0,
+        "n_passes": null,
+        "stepdown": 4.0,
+        "strategy": "parallel_pocket",
+        "climb": true,
+        "contour_side": "auto",
+        "stepover_factor": 0.9,
+        "stepover_mm": null,
+        "parallel_axis": "Y",
+        "pocket_direction": "outside_in"
+      }
+    },
+    "孔 深22": {
+      "enabled": true,
+      "params": {
+        "tool": "T1",
+        "depth": 22.0,
+        "n_passes": null,
+        "stepdown": 10.0,
+        "strategy": "contour",
+        "climb": true,
+        "contour_side": "inside",
+        "stepover_factor": 0.9,
+        "stepover_mm": null,
+        "parallel_axis": "X",
+        "pocket_direction": "outside_in"
+      }
     }
-  }
+  },
+  "preset_rules": [
+    {"name": "圆槽", "enabled": true,
+     "params": {"tool": "T1", "depth": 0.0, "n_passes": null, "stepdown": 0.0,
+                "strategy": "spiral", "climb": true, "contour_side": "auto",
+                "stepover_factor": 0.9, "stepover_mm": null,
+                "parallel_axis": "X", "pocket_direction": "outside_in"}},
+    {"name": "矩形沉槽", "enabled": true,
+     "params": {"tool": "T1", "depth": 0.0, "n_passes": null, "stepdown": 0.0,
+                "strategy": "offset_pocket", "climb": true, "contour_side": "auto",
+                "stepover_factor": 0.9, "stepover_mm": null,
+                "parallel_axis": "X", "pocket_direction": "outside_in"}},
+    {"name": "凹槽", "enabled": true,
+     "params": {"tool": "T1", "depth": 0.0, "n_passes": null, "stepdown": 0.0,
+                "strategy": "offset_pocket", "climb": true, "contour_side": "auto",
+                "stepover_factor": 0.9, "stepover_mm": null,
+                "parallel_axis": "X", "pocket_direction": "outside_in"}},
+    {"name": "开放链", "enabled": true,
+     "params": {"tool": "T1", "depth": 0.0, "n_passes": null, "stepdown": 0.0,
+                "strategy": "vector_cut", "climb": true, "contour_side": "auto",
+                "stepover_factor": 0.9, "stepover_mm": null,
+                "parallel_axis": "X", "pocket_direction": "outside_in"}},
+    {"name": "外框", "enabled": true,
+     "params": {"tool": "T1", "depth": 0.0, "n_passes": null, "stepdown": 0.0,
+                "strategy": "contour", "climb": true, "contour_side": "auto",
+                "stepover_factor": 0.9, "stepover_mm": null,
+                "parallel_axis": "X", "pocket_direction": "outside_in"}},
+    {"name": "剖面孔", "enabled": true,
+     "params": {"tool": "T1", "depth": 0.0, "n_passes": null, "stepdown": 0.0,
+                "strategy": "spiral", "climb": true, "contour_side": "auto",
+                "stepover_factor": 0.9, "stepover_mm": null,
+                "parallel_axis": "X", "pocket_direction": "outside_in"}},
+    {"name": "非标孔", "enabled": true,
+     "params": {"tool": "T1", "depth": 0.0, "n_passes": null, "stepdown": 0.0,
+                "strategy": "spiral", "climb": true, "contour_side": "auto",
+                "stepover_factor": 0.9, "stepover_mm": null,
+                "parallel_axis": "X", "pocket_direction": "outside_in"}}
+  ]
 }
