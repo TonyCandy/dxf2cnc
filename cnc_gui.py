@@ -81,7 +81,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(APP_TITLE)
-        self.geometry("1280x800")
+        self.geometry("1400x800")
 
         # 配置加载（config 存在则用）
         cfg = JobConfig()
@@ -1008,7 +1008,7 @@ class RuleTab(ttk.Frame):
             cols, heads, widths = (("c0", "c1", "c2", "c3", "c4", "c5", "c6"),
                                    ("启", "分支", "刀", "深度", "分刀", "策略",
                                     "刀位"),
-                                   (25, 80, 30, 35, 35, 60, 40))
+                                   (25, 80, 30, 35, 35, 70, 60))
         else:   # layers
             self.fields = ([("enabled", "启用", "combo", _RULE_ENABLED),
                             ("name", "图层名（如 T01）", "entry")]
@@ -1016,7 +1016,7 @@ class RuleTab(ttk.Frame):
             cols, heads, widths = (("c0", "c1", "c2", "c3", "c4", "c5", "c6"),
                                    ("启", "图层", "刀", "深度", "分刀", "策略",
                                     "刀位"),
-                                   (25, 80, 30, 35, 35, 60, 40))
+                                   (25, 80, 30, 35, 35, 70, 60))
         self.tree = ttk.Treeview(self, columns=cols, show="headings", height=14)
         for k, h, w in zip(cols, heads, widths):
             self.tree.heading(k, text=h)

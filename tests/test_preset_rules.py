@@ -135,7 +135,9 @@ def test_current_repo_rules_json_valid():
     r = Rules.load(p)
     assert all(h.enabled for h in r.standard_holes)
     keys = list(r.layer_defaults)
-    assert keys.index("轮廓外 深22") < keys.index("轮廓外"), "§8.2：长名必须排在短名上面"
+    assert "轮廓外" in keys and "轮廓外 深22" in keys
+    # 顺序由用户在图层 Tab 拖动决定（023 复盘：用户业务数据不进顺序断言）；
+    # 长名优先于短名的顺序语义由 test_match_layer_rule_containment_order 在合成数据上验证
     assert r.layer_defaults["孔 深22"].params.depth == 22.0
     assert list(r.preset_rules) == list(_preset_seed_defaults())   # R1-R8 序
     assert list(r.preset_rules)[:5] == ["圆槽", "矩形沉槽", "凹槽", "开放链", "外框"]
