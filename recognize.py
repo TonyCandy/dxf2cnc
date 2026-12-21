@@ -303,6 +303,19 @@ def snap_diameter(d: float, standard: list[float], tol: float) -> float:
     return best
 
 
+_WARN_DEPTH_ZERO = "深度为 0：请确认参数"
+
+
+def _warn_depth_zero(f: Feature) -> None:
+    """规则命中但深度未填：统一追加一次通用告警（原地修改 f.warnings）。
+
+    收敛 recognize 各规则分支里重复内联的「深度为 0 的通用告警」，
+    避免同一含义的告警在 5 处分支各写一遍、后续改文案出现漂移。
+    """
+    if f.params.depth <= 0:
+        f.warnings.append(_WARN_DEPTH_ZERO)
+
+
 def recognize(data: DxfData, cfg: JobConfig | None = None,
               rules: Rules | None = None) -> RecognitionResult:
     """L1 → L2 → L3 主流程。"""
@@ -422,8 +435,7 @@ def recognize(data: DxfData, cfg: JobConfig | None = None,
                     f = new_feature(CIRCULAR_POCKET, c, p,
                                     f"φ{d_raw:.1f} 孔·图层规则 @ ({c.centroid[0]:.1f}, {c.centroid[1]:.1f})",
                                     f"φ{d_raw:.1f} 圆槽")
-                    if p.depth <= 0:
-                        f.warnings.append("深度为 0：请确认参数")
+                    _warn_depth_zero(f)
                     continue
                 # ③/④：按角色分支取预设；未配置该分支预设 → 原硬编码兜底（原样保留）
                 if role == ROLE_SECTION:
@@ -434,8 +446,8 @@ def recognize(data: DxfData, cfg: JobConfig | None = None,
                                     "剖面钻孔")
                     if pr is None:
                         f.warnings.append("剖面线层圆：请确认刀号与深度")
-                    elif p.depth <= 0:
-                        f.warnings.append("深度为 0：请确认参数")
+                    else:
+                        _warn_depth_zero(f)
                 elif role == ROLE_DRILL:
                     pr = match_preset_rule(rules.preset_rules, "非标孔")
                     p = pr.params.onto(FeatureParams()) if pr is not None \
@@ -444,8 +456,8 @@ def recognize(data: DxfData, cfg: JobConfig | None = None,
                                     f"φ{d_raw:.1f} 孔")
                     if pr is None:
                         f.warnings.append(f"φ{d_raw:.1f} 非标准孔径：请确认参数")
-                    elif p.depth <= 0:
-                        f.warnings.append("深度为 0：请确认参数")
+                    else:
+                        _warn_depth_zero(f)
                 else:
                     pr = match_preset_rule(rules.preset_rules, "圆槽")
                     p = pr.params.onto(FeatureParams()) if pr is not None \
@@ -455,8 +467,8 @@ def recognize(data: DxfData, cfg: JobConfig | None = None,
                                     f"φ{d_raw:.1f} 圆槽")
                     if pr is None:
                         f.warnings.append("圆槽：深度需手填")
-                    elif p.depth <= 0:
-                        f.warnings.append("深度为 0：请确认参数")
+                    else:
+                        _warn_depth_zero(f)
             continue
 
         # 矩形 / 一般闭环
@@ -479,7 +491,7 @@ def recognize(data: DxfData, cfg: JobConfig | None = None,
             if ld is None and p.depth <= 0:
                 # 规则全未命中 → 原"矩形沉槽：深度需手填"；规则命中但 depth=0 → 通用提示
                 f.warnings.append("矩形沉槽：深度需手填" if pr is None
-                                  else "深度为 0：请确认参数")
+                                  else _WARN_DEPTH_ZERO)
         else:
             # R6 一般凹槽：非矩形闭环同样查图层默认规则（023：精确→包含 + 分支预设）
             ld = match_layer_rule(rules.layer_defaults, c.layer)
@@ -490,8 +502,7 @@ def recognize(data: DxfData, cfg: JobConfig | None = None,
                 f = new_feature(POCKET, c, p,
                                 f"{c.layer} 凹槽 {c.area:.0f}mm² @ ({c.centroid[0]:.1f}, {c.centroid[1]:.1f})",
                                 f"{c.layer} 凹槽")
-                if p.depth <= 0:
-                    f.warnings.append("深度为 0：请确认参数")
+                _warn_depth_zero(f)
             else:
                 p = FeatureParams(strategy=OFFSET_POCKET)
                 f = new_feature(POCKET, c, p,
