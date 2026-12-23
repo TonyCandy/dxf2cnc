@@ -129,6 +129,7 @@ class App(tk.Tk):
         cb = ttk.Combobox(bar, textvariable=self._sort_var, state="readonly",
                           width=10, values=list(self._sort_names.keys()))
         cb.pack(side=tk.LEFT, padx=2)
+        cb.bind("<<ComboboxSelected>>", self._on_sort_selected)
         # 板厚 / 回零
         ttk.Label(bar, text="板厚:").pack(side=tk.LEFT, padx=(10, 0))
         self.ent_thick = ttk.Entry(bar, width=5)
@@ -314,6 +315,8 @@ class App(tk.Tk):
         b = self.boards[i]
         self.current = b
         self._dxf_path = b.path
+        # 切板先恢复该板自己的排序策略，避免上一块板的手动锁定串到新板
+        self._sort_var.set(self._sort_cn_for(b.sort_mode))
         self.views.fill_layers(b.data.layer_roles, b.layer_counts)
         self.view.set_data(b.result.contours, b.result.features, b.ignored_objs)
         if sort_now or not b.ordered:
@@ -393,10 +396,28 @@ class App(tk.Tk):
             bg_color=C_BG, strip_color=C_COVERAGE, missed_color=C_COVER_HOLE)
         self.view.set_coverage_draw_data(cov_draw, missed_draw)
 
+    def _sort_cn_for(self, mode: str) -> str:
+        for cn, key in self._sort_names.items():
+            if key == mode:
+                return cn
+        return "绕板默认"
+
+    def _sort_code_for(self, mode: str, default: str = "around") -> str:
+        for cn, key in self._sort_names.items():
+            if key == mode or cn == mode:
+                return key
+        return default
+
+    def _on_sort_selected(self, _event=None):
+        """下拉框只记录到当前板；点“智能排序”才按所选策略重排。"""
+        if self.current is not None:
+            self.current.sort_mode = self._sort_code_for(self._sort_var.get())
+
     def do_sort(self):
         if self.current is None or not self.current.result:
             return
-        strategy = self._sort_names.get(self._sort_var.get(), "around")
+        strategy = self._sort_code_for(self._sort_var.get())
+        self.current.sort_mode = strategy
         sort_board(self.current, strategy)
         self._refresh_views()
         n = sum(1 for f in self.current.ordered if f.params.enabled)
@@ -430,6 +451,7 @@ class App(tk.Tk):
             ff.order = i + 1
         # 直接写活动板（Board 自带状态，无需同步回 job）
         self.current.ordered = lst
+        self.current.sort_mode = "manual"
         self._sort_var.set("手动锁定")
         self._refresh_views()
         self.status.set(f"手动排序：{f.kind_cn()} → 第 {f.order} 号")
@@ -453,6 +475,7 @@ class App(tk.Tk):
         for i, ff in enumerate(new):
             ff.order = i + 1
         self.current.ordered = new
+        self.current.sort_mode = "manual"
         self._sort_var.set("手动锁定")
         self._refresh_views()
         self.status.set(f"块移动：{len(block)} 个特征 → 第 {at + 1} 号"
@@ -493,7 +516,7 @@ class App(tk.Tk):
             "dxf_path": dxf_path or getattr(self, "_dxf_path", ""),
             "tools": [asdict(t) for t in snap_lib.tools.values()],
             "job_cfg": asdict(snap_cfg),
-            "sort_mode": self._sort_names.get(self._sort_var.get(), "around"),
+            "sort_mode": board.sort_mode,
             "contours": [asdict(c) for c in board.result.contours],
             "stock_id": board.result.stock.id if board.result.stock else "",
             "features": [asdict(f) for f in board.result.features],
@@ -551,6 +574,9 @@ class App(tk.Tk):
                                            data.get("job_cfg", {}))) \
             if data.get("job_cfg") else None
         snap_lib = ToolLibrary(tools) if tools else None
+        # 旧快照无 sort_mode 或值非法 → 沿用手动锁定（兼容旧行为）
+        mode = self._sort_code_for(data.get("sort_mode", "手动锁定"),
+                                   default="manual")
         if restore_globals:
             # 单文件打开语义=完全恢复会话（保持现状）
             if snap_cfg is not None:
@@ -558,13 +584,7 @@ class App(tk.Tk):
             if snap_lib is not None:
                 self.lib = snap_lib
                 self.params.lib = self.lib   # 面板构造时抓的是旧引用，同步
-            mode = data.get("sort_mode", "手动锁定")
-            for cn, key in self._sort_names.items():
-                if key == mode or cn == mode:
-                    self._sort_var.set(cn)
-                    break
-            else:
-                self._sort_var.set("手动锁定")
+            self._sort_var.set(self._sort_cn_for(mode))
         stock_id = data.get("stock_id", "")
         stock = next((c for c in contours if c.id == stock_id), None)
         result = RecognitionResult(contours=contours, features=features,
@@ -582,7 +602,7 @@ class App(tk.Tk):
                       ignored_objs=data.get("ignored_objs", []),
                       moves_cache=moves_by_tool,
                       feature_cache=feature_moves,
-                      cfg=snap_cfg, lib=snap_lib)
+                      cfg=snap_cfg, lib=snap_lib, sort_mode=mode)
         board.data.layer_roles = data.get("layer_roles", {})
         # 本次快照触发的新增忽略字段告警：弹窗可见（已弹即消费，防重复）
         new_issues = FILTER_ISSUES[n_warn:]
@@ -737,14 +757,13 @@ class App(tk.Tk):
         out_dir = filedialog.askdirectory(title="批量导出到目录")
         if not out_dir:
             return
-        strategy = self._sort_names.get(self._sort_var.get(), "around")
         lib = self.lib
         self._read_stock_inputs()
         # ---- 每板导出前检查（统一走纯函数） ----
         problems: list[str] = []
         for b in self.boards:
             if not b.ordered:
-                sort_board(b, strategy)
+                sort_board(b, b.sort_mode)
             problems.extend(_collect_export_problems(
                 b.result.features, b.result.contours, lib,
                 self.cfg.stock_thickness, prefix=f"[{b.name}] "))

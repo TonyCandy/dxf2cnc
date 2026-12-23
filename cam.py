@@ -40,7 +40,8 @@ class Board:
                  moves_cache: dict | None = None,
                  feature_cache: dict | None = None,
                  cfg: JobConfig | None = None,
-                 lib: ToolLibrary | None = None):
+                 lib: ToolLibrary | None = None,
+                 sort_mode: str = "around"):
         self.name = name
         self.path = path
         self.result = result
@@ -59,6 +60,8 @@ class Board:
         # 全局改刀立即生效。混选打开时快照存这里，不再静默丢弃。
         self.cfg = cfg
         self.lib = lib
+        # 板级排序策略（多板各自独立保留；新板默认绕板）
+        self.sort_mode = sort_mode or "around"
 
 
 # ----------------------------------------------------------------------------
@@ -90,7 +93,7 @@ def moves_by_tool(board: Board, lib: ToolLibrary,
     eff_lib = board.lib or lib
     eff_cfg = board.cfg or cfg
     if not board.ordered:
-        sort_board(board)
+        sort_board(board, board.sort_mode)
     by_id = {c.id: c for c in board.result.contours}
     out: dict[str, list[Move]] = {}
     for f in board.ordered:
@@ -122,7 +125,7 @@ def moves_by_feature(board: Board, lib: ToolLibrary,
     eff_lib = board.lib or lib
     eff_cfg = board.cfg or cfg
     if not board.ordered:
-        sort_board(board)
+        sort_board(board, board.sort_mode)
     by_id = {c.id: c for c in board.result.contours}
     out: dict[str, list[Move]] = {}
     for f in board.ordered:
